@@ -5,6 +5,7 @@ ENV GOFLAGS=-mod=mod
 RUN go mod download
 COPY api/ ./api/
 COPY devicebridge/ ./devicebridge/
+COPY internal/ ./internal/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /devicebridge ./devicebridge
 
 FROM scratch

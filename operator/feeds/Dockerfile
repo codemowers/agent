@@ -5,7 +5,7 @@ ENV GOFLAGS=-mod=mod
 RUN go mod download
 COPY api/ ./api/
 COPY feeds/ ./feeds/
-COPY internal/feedmcp/ ./internal/feedmcp/
+COPY internal/ ./internal/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /feeds ./feeds
 
 FROM scratch

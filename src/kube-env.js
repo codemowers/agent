@@ -1,5 +1,5 @@
 import https from 'node:https';
-import {mkdir, readFile, writeFile} from 'node:fs/promises';
+import {appendFile, mkdir, readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
 const serviceAccountDir = '/var/run/secrets/kubernetes.io/serviceaccount';
@@ -61,4 +61,48 @@ export async function prepareKubeEnv(home, env = process.env, dir = serviceAccou
     const host = registryHost(Buffer.from(secret.data?.['.dockerconfigjson'] || '', 'base64').toString('utf8'));
     if (host && env.AGENT_NAME) env.SKAFFOLD_DEFAULT_REPO = `${host}/${env.AGENT_NAME}`;
   } catch { /* no push access: builds stay unconfigured */ }
+}
+
+const skaffoldEnvMarker = '# Written by the agent worker';
+
+// writeSkaffoldEnv gives the checkout a skaffold.env with the worker's build
+// target and how this cluster builds, which the model reads more reliably
+// than MCP guidance. A project's own skaffold.env is left alone; the
+// worker's is refreshed and kept out of Git through .git/info/exclude.
+export async function writeSkaffoldEnv(repo, env = process.env) {
+  if (!env.SKAFFOLD_KUBE_CONTEXT) return;
+  const path = join(repo, 'skaffold.env');
+  try { if (!(await readFile(path, 'utf8')).startsWith(skaffoldEnvMarker)) return; }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const values = ['SKAFFOLD_KUBE_CONTEXT', 'SKAFFOLD_NAMESPACE', 'SKAFFOLD_DEFAULT_REPO']
+    .filter(name => env[name]).map(name => `${name}=${env[name]}`);
+  await writeFile(path, `${skaffoldEnvMarker}; the process environment overrides it.
+# There is no Docker daemon. Build with Skaffold's cluster builder (Kaniko),
+# which runs in the namespace you deploy to; that namespace must hold the
+# ${pushSecret} Secret. In skaffold.yaml:
+#
+#   build:
+#     cluster:
+#       namespace: <deployment namespace>
+#       dockerConfig:
+#         secretName: ${pushSecret}
+#     artifacts:
+#       - image: <name>
+#         kaniko: {}
+#
+# Deploy with Skaffold too: manifests.helm for a chart, or manifests.rawYaml.
+# Then run plain \`skaffold run\`. Never start Kaniko Pods or Jobs yourself.
+# If the build, push or deploy fails, stop and report the exact error.
+#
+# The worker has skaffold, helm, kubectl, git, gh, tea, go, node and python.
+# It has no docker, podman, buildah, pack or kaniko binary; do not look for them.
+${values.join('\n')}
+`);
+  const exclude = join(repo, '.git', 'info', 'exclude');
+  let excluded = '';
+  try { excluded = await readFile(exclude, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (!excluded.split('\n').includes('/skaffold.env')) {
+    await mkdir(join(repo, '.git', 'info'), {recursive: true});
+    await appendFile(exclude, `${excluded && !excluded.endsWith('\n') ? '\n' : ''}/skaffold.env\n`);
+  }
 }

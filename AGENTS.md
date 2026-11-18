@@ -786,7 +786,11 @@ identity separately from later prompt authors and preserve original source event
 Always initialize Git: clone the selected authorized repository, or start an
 empty repository for a Task without one. Existing checkouts are preserved.
 Build samples, such as lolcatz's Dockerfiles and `skaffold.yaml`, come from the
-Codemowers MCP rather than a checkout. Configure global Git user.name/email from agent identity and
+Codemowers MCP rather than a checkout. The worker writes a `skaffold.env` into the checkout,
+excluded through `.git/info/exclude`, with its Skaffold target, the
+`build.cluster` Kaniko recipe using the push Secret, and the tools the runner
+has and lacks; it refreshes its own file but never replaces a project's. The
+worker rules send build and deploy work through it. Configure global Git user.name/email from agent identity and
 `pull.rebase=true`. Work on topic branches; do not force-push or push directly
 to main/master. Creating a local checkout does not create a remote; ask before
 selecting/creating one unless the Task already authorizes it.

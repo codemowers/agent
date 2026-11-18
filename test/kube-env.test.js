@@ -35,3 +35,24 @@ test('template settings win and Skaffold gets no implicit namespace', async t =>
   assert.equal(env.SKAFFOLD_DEFAULT_REPO, 'registry.example.test/custom');
   assert.equal(JSON.parse(await readFile(env.KUBECONFIG, 'utf8')).contexts[0].context.namespace, 'team');
 });
+
+test('skaffold.env tells the model how this cluster builds without touching a project file', async () => {
+  const {writeSkaffoldEnv} = await import('../src/kube-env.js');
+  const {mkdtemp, mkdir, readFile, writeFile, rm} = await import('node:fs/promises');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const repo = await mkdtemp(join(tmpdir(), 'skaffold-env-'));
+  try {
+    await mkdir(join(repo, '.git', 'info'), {recursive: true});
+    const env = {SKAFFOLD_KUBE_CONTEXT: 'in-cluster', SKAFFOLD_DEFAULT_REPO: 'registry.example/agent'};
+    await writeSkaffoldEnv(repo, env);
+    await writeSkaffoldEnv(repo, {...env, SKAFFOLD_NAMESPACE: 'demo'});
+    const written = await readFile(join(repo, 'skaffold.env'), 'utf8');
+    assert.match(written, /kaniko: \{\}/);
+    assert.match(written, /^SKAFFOLD_NAMESPACE=demo$/m);
+    assert.equal(await readFile(join(repo, '.git', 'info', 'exclude'), 'utf8'), '/skaffold.env\n');
+    await writeFile(join(repo, 'skaffold.env'), 'SKAFFOLD_NAMESPACE=mine\n');
+    await writeSkaffoldEnv(repo, env);
+    assert.equal(await readFile(join(repo, 'skaffold.env'), 'utf8'), 'SKAFFOLD_NAMESPACE=mine\n');
+  } finally { await rm(repo, {recursive: true, force: true}); }
+});
