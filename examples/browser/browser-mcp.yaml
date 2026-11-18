@@ -8,10 +8,9 @@
 # renderer exploit reaches every context and this Pod's network position.
 # Share one Deployment per Agent at most, never across Agents or namespaces.
 #
-# There is no bearer authentication: the NetworkPolicy admits only matmlazi
-# worker Pods. TokenReview and SubjectAccessReview would need a
-# system:auth-delegator ClusterRoleBinding that a namespace developer cannot
-# create.
+# The private backend has no bearer authentication: the NetworkPolicy admits only matmlazi
+# worker Pods and the operator gateway. The public gateway checks human
+# OIDC identity and MCP use permissions. Never route ingress to this backend.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -111,6 +110,15 @@ spec:
       app.kubernetes.io/name: browser-mcp
   policyTypes: [Ingress]
   ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: codemowers-agent-system
+          podSelector:
+            matchLabels:
+              app: agent-operator
+      ports:
+        - port: mcp
     - from:
         - namespaceSelector:
             matchLabels:

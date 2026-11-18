@@ -21,3 +21,12 @@ so Skaffold can replace bare image names with the images it built. */}}
 {{- define "agent.rabbitmqPrefix" -}}
 {{- trimSuffix "-events" (include "agent.rabbitmq" .) -}}
 {{- end -}}
+
+{{- define "agent.imagePullSecrets" -}}
+{{- with compact .Values.imagePullSecrets }}
+imagePullSecrets:
+{{- range . }}
+  - name: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}

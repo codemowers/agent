@@ -26,9 +26,12 @@ spec:
           allowPrivilegeEscalation: false
           runAsNonRoot: true
           runAsUser: 1000
+          runAsGroup: 1000
+          capabilities:
+            drop: [ALL]
         env:
           - name: PATH
-            value: /opt/tools/kubectl/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            value: /opt/tools/kubectl/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
           # The push Secret lives in the workload namespace demo, not in the
           # worker's own namespace.
           - name: SKAFFOLD_DEFAULT_REPO
@@ -68,11 +71,13 @@ spec:
           requests:
             storage: 5Gi
   # Keys of matmlazi-credentials reach the worker as environment variables:
-  # ANTHROPIC_API_KEY for the model, GH_TOKEN and GITEA_TOKEN for the forges.
+  # AGENT_MODEL_API_KEY for the model, GH_TOKEN and GITEA_TOKEN for the forges.
   credentialSecretRef:
     name: matmlazi-credentials
   model:
-    backend: claude
+    backend: opencode
+    name: gemma-4-26B-A4B-it-UD-Q6_K.gguf
+    baseURL: http://llama-gemma-4-26b-q6.llm.svc.cluster.local:8080/v1
   gitProviders:
     - type: github
       serverURL: https://github.com

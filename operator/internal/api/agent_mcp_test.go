@@ -73,6 +73,23 @@ func TestAgentMCPBindsWorkerToOwnTaskAndAgent(t *testing.T) {
 	if response := call("valid", "list_tasks", `{}`); response.Code != 200 || strings.Contains(response.Body.String(), "foreign") || !strings.Contains(response.Body.String(), "peer") {
 		t.Fatalf("Task list scope wrong: %s", response.Body.String())
 	}
+	// A resumed queue can fill the entire supported input-ID bound. Its
+	// request must fit the transport before the tool validates those bounds.
+	messageIDs := make([]string, 1000)
+	for i := range messageIDs {
+		messageIDs[i] = strings.Repeat("a", 160)
+	}
+	start, _ := json.Marshal(map[string]any{"id": "backlog-turn", "messageIds": messageIDs, "promptBytes": 765432})
+	if response := call("valid", "report_turn_start", string(start)); response.Code != 200 || strings.Contains(response.Body.String(), `"error"`) {
+		t.Fatalf("full queued turn rejected: %d %s", response.Code, response.Body.String())
+	}
+	var startedTask agentsv1alpha1.Task
+	if err := store.Get(context.Background(), client.ObjectKeyFromObject(task), &startedTask); err != nil {
+		t.Fatal(err)
+	}
+	if taskDisplay(&startedTask).TurnPromptBytes == nil || *taskDisplay(&startedTask).TurnPromptBytes != 765432 {
+		t.Fatal("prompt size missing from Task display")
+	}
 	if response := call("valid", "report_turn_start", `{}`); response.Code != 200 || strings.Contains(response.Body.String(), `"error"`) {
 		t.Fatalf("start rejected: %s", response.Body.String())
 	}
@@ -101,6 +118,9 @@ func TestAgentMCPBindsWorkerToOwnTaskAndAgent(t *testing.T) {
 	if response := call("valid", "report_progress", `{"id":"progress-1","content":"Reading files"}`); response.Code != 200 || strings.Contains(response.Body.String(), `"error"`) {
 		t.Fatalf("own progress rejected: %s", response.Body.String())
 	}
+	if response := call("valid", "report_turn_start", `{"id":"turn-1"}`); strings.Contains(response.Body.String(), `"error"`) {
+		t.Fatal(response.Body.String())
+	}
 	if response := call("valid", "report_turn_progress", `{"id":"turn-1","content":"","backend":"claude","model":"claude-opus-test"}`); response.Code != 200 || strings.Contains(response.Body.String(), `"error"`) {
 		t.Fatalf("model-only turn progress rejected: %s", response.Body.String())
 	}
@@ -117,8 +137,8 @@ func TestAgentMCPBindsWorkerToOwnTaskAndAgent(t *testing.T) {
 	if err := store.Get(context.Background(), client.ObjectKeyFromObject(task), &streamed); err != nil {
 		t.Fatal(err)
 	}
-	if (streamed.Status.Progress.Summary == "Reading the operator" || streamed.Status.Progress.Summary == "Comparing approaches") || len(streamed.Status.Conversation) != 1 {
-		t.Fatalf("turn progress written to Task status: %+v", streamed.Status)
+	if streamed.Status.TurnProgress == nil || streamed.Status.TurnProgress.ID != "turn-1" || streamed.Status.Progress.Summary != "Reading files" {
+		t.Fatalf("turn checkpoint missing or replaced legacy progress: %+v", streamed.Status)
 	}
 	var foreignAfterProgress agentsv1alpha1.Task
 	if err := store.Get(context.Background(), client.ObjectKeyFromObject(foreign), &foreignAfterProgress); err != nil {
@@ -133,7 +153,7 @@ func TestAgentMCPBindsWorkerToOwnTaskAndAgent(t *testing.T) {
 	at := time.Now().UTC().Format(time.RFC3339Nano)
 	arg, _ := json.Marshal(map[string]any{"id": "turn-1", "summary": "Done", "completedAt": at,
 		"backend": "claude", "model": "claude-sonnet-test", "metrics": map[string]int64{
-			"durationMs": 12000, "inputTokens": 42, "outputTokens": 0, "cacheReadTokens": 7}})
+			"durationMs": 12000, "promptBytes": 765432, "contextTokens": 49, "inputTokens": 42, "outputTokens": 0, "cacheReadTokens": 7}})
 	if response := call("valid", "report_turn_result", string(arg)); response.Code != 200 || strings.Contains(response.Body.String(), `"error"`) {
 		t.Fatalf("result rejected: %s", response.Body.String())
 	}
@@ -147,6 +167,8 @@ func TestAgentMCPBindsWorkerToOwnTaskAndAgent(t *testing.T) {
 	turn := current.Status.Conversation[1]
 	if turn.Backend != "claude" || turn.Model != "claude-sonnet-test" || turn.Metrics == nil ||
 		turn.Metrics.DurationMs == nil || *turn.Metrics.DurationMs != 12000 ||
+		turn.Metrics.PromptBytes == nil || *turn.Metrics.PromptBytes != 765432 ||
+		turn.Metrics.ContextTokens == nil || *turn.Metrics.ContextTokens != 49 ||
 		turn.Metrics.InputTokens == nil || *turn.Metrics.InputTokens != 42 ||
 		turn.Metrics.OutputTokens == nil || *turn.Metrics.OutputTokens != 0 ||
 		turn.Metrics.CacheReadTokens == nil || *turn.Metrics.CacheReadTokens != 7 {
@@ -300,5 +322,51 @@ func TestCreditExhaustionSuspendsOnlyOwningTask(t *testing.T) {
 	}
 	if current.Spec.Suspend {
 		t.Fatal("peer suspended")
+	}
+}
+
+func TestResultReplayAcrossTaskAndWorkerCreation(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name, completedAt       string
+		wantError, wantRecorded bool
+	}{
+		{name: "receipt predating retained Task", completedAt: now.Add(-2 * time.Hour).Format(time.RFC3339Nano)},
+		{name: "receipt predating replacement Pod", completedAt: now.Add(-30 * time.Minute).Format(time.RFC3339Nano), wantRecorded: true},
+		{name: "future timestamp", completedAt: now.Add(10 * time.Minute).Format(time.RFC3339Nano), wantError: true},
+		{name: "invalid timestamp", completedAt: "invalid", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			task := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "triage", Namespace: "agents", CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))}, Status: agentsv1alpha1.TaskStatus{WorkerPodUID: "replacement", Activity: "starting"}}
+			store := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(task).WithObjects(task).Build()
+			h := &Handler{Client: store}
+			scope := &workerScope{Task: *task, Pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "replacement", CreationTimestamp: metav1.NewTime(now.Add(-time.Minute))}}}
+			arg, _ := json.Marshal(map[string]any{"id": "retained-turn", "summary": "Credit balance is too low", "completedAt": tc.completedAt, "backend": "claude", "failureReason": "credits_exhausted"})
+			result, err := h.callAgentTool(context.Background(), scope, "report_turn_result", arg)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("result=%v error=%v", result, err)
+			}
+			if !tc.wantError && !tc.wantRecorded {
+				encoded, _ := json.Marshal(result)
+				if !strings.Contains(string(encoded), "completion_predates_task") {
+					t.Fatalf("missing historical receipt acknowledgement: %s", encoded)
+				}
+			}
+			var current agentsv1alpha1.Task
+			if err := store.Get(context.Background(), client.ObjectKeyFromObject(task), &current); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantRecorded {
+				if current.Status.LastResultAt == nil || len(current.Status.Conversation) != 2 || !current.Spec.Suspend {
+					t.Fatalf("replacement Pod result not recorded: %+v", current)
+				}
+			} else if current.Status.LastResultAt != nil || current.Status.Progress != nil || len(current.Status.Conversation) != 0 || current.Spec.Suspend || current.Status.Activity != "starting" {
+				t.Fatalf("rejected or historical result changed Task: %+v", current)
+			}
+		})
 	}
 }

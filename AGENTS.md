@@ -15,8 +15,8 @@ In the segmentation example in `docs/security-model.md`, customer support has th
 prompt-injection exposure, developer has the greatest supply-chain and
 privilege-escalation exposure, and kube admin has the greatest sensitive-data
 disclosure risk due to cluster-wide access. Developer builds with Kaniko and
-deploys development workloads only in namespaces its RBAC grants, alongside cluster-wide
-operational reads. Platform admission must enforce user namespace isolation
+deploys development workloads only in namespaces its RBAC grants; operational
+reads are scoped by the same RBAC. Platform admission must enforce user namespace isolation
 (`hostUsers: false`) or a supported Kata runtime for those Pods and reject host
 access/confinement bypasses. Kata and local models do not remove API privileges
 or prevent abuse of credentials and data available to an agent.
@@ -28,7 +28,9 @@ or prevent abuse of credentials and data available to an agent.
 - Use single quotes for JavaScript strings and template literals for interpolation.
   Quotes embedded in JSON, selectors and CLI configuration are data.
 - Build this harness with Skaffold's cluster Kaniko builder and the configured
-  Zot repository. Worker application builds use the separate sandbox workflow below.
+  Zot repository, or with the `local` profile, which builds with the local
+  Docker daemon and pushes with the workstation's registry login. Worker
+  application builds use the separate sandbox workflow below.
 - Keep tooling and dependency Docker stages independent of source/frontend stages.
   Pin dependencies and coding CLIs; production images receive pruned dependencies.
   Exclude credentials, local configuration, generated output and editor files from
@@ -147,8 +149,9 @@ kind's variables from the CLI environment; tea also sends `GH_TOKEN` to
 external repository reference also receives its provider's key as
 `AGENT_FORGE_TOKEN` for checkout.
 Agent names are lowercase letters and digits, so the `<name>-` prefix of one
-Agent never matches another Agent's resources. The operator may get only the
-credential Secrets listed in the chart's `operator.credentialSecretNames`,
+Agent never matches another Agent's resources. The operator may get the explicitly named
+credential Secrets granted by `examples/operator-credentials.yaml` in `agents`,
+or those listed in the chart's `operator.credentialSecretNames`,
 for forge probes, forge assignment checks and model discovery; Agents with
 other Secrets run without them. Neither the operator nor the webhook receiver
 has Secret list/watch.
@@ -182,7 +185,10 @@ authentication. Keep sender namespace, Pod selectors and Alertmanager routing
 out of Helm values; the sender-side egress policy is an example manifest. Sender verification is separate from the
 RabbitMQ publisher identity described below.
 Agent and Task CRDs use `codemowers.ai/v1alpha1` directly, with resource names
-`agents.codemowers.ai` and `tasks.codemowers.ai`.
+`agents.codemowers.ai` and `tasks.codemowers.ai`. The chart ships the CRDs in
+`chart/crds/`, which Helm installs once and never upgrades; apply them with
+`kubectl apply --server-side` before upgrades, as the Agent CRD is too large
+for client-side apply.
 This checkout deploys the Go operator as `agent-operator` and the webhook
 receiver as `agent-operator-webhook` in the existing
 `codemowers-agent-system` namespace. An Agent and its workers may live in the
@@ -193,7 +199,11 @@ namespace. Harness NetworkPolicies admit worker Pods from any namespace, and
 Agent namespaces get no NetworkPolicies for now. Where a worker may deploy is
 RBAC alone: it can hold grants in several workload namespaces and discovers
 them through the Driftmower MCP. Here all Agents share the `agents`
-namespace and `matmlazi` deploys into `demo`. Placing workers in a namespace other
+namespace and `matmlazi` deploys into `demo`, `vt` and `planner` through the same
+platform-owned `developer` ClusterRole used by human developers such as
+`asterate`, bound separately in each project namespace. Developer grants
+include project Secrets and workload exec/port-forward, but no RBAC management;
+workers receive no developer grant in `agents`. Placing workers in a namespace other
 than their Agent's, so that a hosted tenant's worker memory counts against a
 quota outside its sandbox, is not implemented yet. Their hosts are `dashboard` and `webhook`. The chart owns
 the `agent-events` RabbitmqCluster (`rabbitmq.name`) and its intake topology;
@@ -247,18 +257,29 @@ requests and limits from `Agent.spec.resources` are also copied into new Tasks
 as `Task.spec.resources`; Task edits replace the Pod, while Agent edits affect
 new Tasks. A same-backend Task model ID change is sent over RabbitMQ and starts
 a new native session epoch; backend or credential changes replace the Pod.
-An optional `Agent.spec.instructions` describes the Agent's role, such as
-cluster administrator, and leads every worker turn's prompt; it is part of the
-worker configuration hash, so edits replace a running worker between turns.
+The worker prompt is short and ends with the request. The worker's standing
+rules (identity, `Agent.spec.instructions`, scope, branch, build and prefix
+rules) lead the first prompt of each native session and the next prompt after
+they change; a new session also gets the Task's previous summary and current
+objective. Nothing is written into the repository, so a checkout's own
+`AGENTS.md` is untouched. Instructions are part of the worker configuration
+hash, so edits replace a running worker between turns.
 `Task.spec.objective` reaches a new Task through its queued objective message.
 Each worker Pod also receives the current objective, and runtime configuration
-messages carry later edits. The worker records the objective it last applied
-outside the repository and rewrites `specs/task-<name>.md` only when the
-objective changes, keeping the replaced file as `specs/task-<name>.previous.md`
-and telling the next turn; restarts keep edits to the spec. Task titles are short display names in `Task.spec.title`. The initial
-worker prompt asks the worker to summarize the objective and set its own title through the
-execution-bound Agent MCP; only the operator writes the Task spec. The Task
-metadata name remains the stable ID, and the UI updates on Task watch events.
+messages carry later edits, which the next prompt states. Task titles are
+short display names in `Task.spec.title`. The objective prompt asks the worker
+to set its own title through the execution-bound Agent MCP; only the operator
+writes the Task spec. The Task metadata name remains the stable ID, and the UI
+updates on Task watch events.
+`AGENT_CONTEXT_TOKENS` in the Agent's Pod template caps a native session's
+context (default 64k tokens for OpenCode, 200k otherwise): Claude gets
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, Codex `model_auto_compact_token_limit` and
+OpenCode the model's `limit.context`, so long-lived Tasks compact instead of
+rereading an ever-growing history every turn.
+Harness services and the example Agent workers run as UID/GID 1000:1000,
+with non-root execution, privilege escalation disabled and all Linux capabilities
+dropped. They use the native runtime, without Kata. Worker Pods additionally
+retain `hostUsers: false`; this does not select a Kata runtime.
 The Go `WorkerPodVersion` is stamped on each worker Pod and included
 in its configuration hash. A configuration or attachment change replaces a
 worker only between turns, never during one. Bumping it replaces all active worker Pods as the
@@ -267,12 +288,18 @@ inherits the last result time for its idle deadline. Pod start, stop and
 terminal exit entries include actual Pod names in
 bounded Task conversation history. A clean exit reads "exited" and adds no
 line after an operator stop; a failed exit gives its reason, such as
-OOMKilled, and exit code, and failed Pods remain for diagnosis. Before starting each model turn, the worker collects the broker queue snapshot,
+OOMKilled, and exit code, and failed Pods remain for diagnosis.
+The internal Agent MCP request body is bounded to 1 MiB so turn-start reports
+fit the supported 1,000 input IDs of up to 160 bytes each, including JSON
+escaping.
+Before starting each model turn, the worker collects the broker queue snapshot,
 including any redelivered interrupted input, and presents all pending instructions
 together in delivery order. Later steering takes precedence over conflicting older
 instructions. Inputs stay unacknowledged until their combined turn has a durable
 receipt; replacements skip completed inputs and include newly queued steering.
 Messages arriving during a turn remain queued for the next turn.
+Native CLI prompts are written to private execution files and supplied through
+stdin, so a combined queue snapshot cannot exceed OS argument-size limits.
 The worker starts the idle clock
 after a successful CLI turn, continues reading its RabbitMQ queue until that
 deadline, and exits when the queue stays empty. Zero means immediate exit.
@@ -297,8 +324,25 @@ MCP calls: server, tool, running/done/failed and arguments as compact JSON of
 at most 500 characters with secret-looking keys masked. The live bubble lists
 them while the turn runs; call results are never streamed or stored. Backend-exposed thinking/reasoning text is streamed separately, bounded to 8000
 bytes, and shown in a collapsible Thinking section of the single live bubble.
-Thinking and tool activity are ephemeral SSE data, never CRD conversation fields.
-The turn result stores only the ordinary full response text. Claude turns run with background tasks disabled because
+The latest turn's text, thinking and masked tool activity are checkpointed at
+most once per second in Task.status.turnProgress. Ordinary partial text also
+joins conversation and is replaced in place by the final result. Suspension
+and reload preserve this bounded transcript; tool results are never saved.
+Turn metadata renders the latest reported model context in tokens, including
+cached input, independently of cumulative turn usage. Before native token usage
+arrives, it shows the exact initial CLI prompt bytes rather than a token estimate.
+The initial prompt size is recorded at turn start and survives a browser reload;
+live context tokens use SSE and final context/prompt sizes join the turn metrics.
+The task view offers Inspect prompt while its worker runs. An authorized Task
+reader requests the exact saved CLI prompt through the Pod control queue; the
+worker streams it to that operator replica using its bound token. The prompt
+never enters CRD status or logs. The inspector shows plain text with Copy;
+native CLI history, system instructions and tool schemas are additional context.
+MCP buttons prefer `serverInfo.title`, then the formatted implementation name;
+registration-name fallbacks remove a duplicated leading release/component name.
+The turn result stores only the ordinary full response text. `AGENT_MAX_TURN_BUDGET_USD` in the Agent's Pod template
+environment caps one Claude turn through `--max-budget-usd`; an exceeded turn fails like any
+other. Claude turns run with background tasks disabled because
 a headless turn's exit would kill background subagents and lose their results. A terminal Pod's
 termination message remains a fallback summary. Native CLI credit exhaustion
 is reported as `failureReason: credits_exhausted` through the execution-bound
@@ -443,6 +487,21 @@ authorize each call: advertise only Kubernetes-native servers, which check
 TokenReview and SubjectAccessReview per call, credentialed servers whose
 credential is scoped to what the grantees may do, or authless servers with
 nothing sensitive (see `docs/security-model.md`).
+Public laptop MCP access uses the dashboard ingress at `/mcp/browser` and
+`/mcp/feeds`, enabled through `publicMCP` Helm values. The operator validates
+resource-bound human OIDC access tokens and checks the same custom `use` verb as
+worker attachment. It strips human credentials before proxying Browser MCP and
+binds browser session IDs to the user for one hour of inactivity; bindings are
+replica-local, so clients reconnect after replacement or replica changes. Browser
+NetworkPolicy admits the operator gateway alongside scoped worker Pods. Public
+Feeds additionally checks `list feeds` in the explicitly requested namespace and
+shares feed result construction with the worker-only transport. MCP registrations
+advertise laptop URLs through `codemowers.ai/public-url` and public OAuth client
+configuration through `codemowers.ai/client-config-url`; worker URLs remain private.
+`scripts/configure-cluster-mcp.py` discovers listable registrations, checks current
+human `use` grants, previews by default, and configures installed laptop clients
+only with `--apply`, preserving other settings and never copying Agent Secrets.
+
 Alertmanager notifications posted to Slack by a bot and human replies in that
 thread are separate arrivals. Ignore bot echoes, preserve a human reply's
 Slack source and receipt, and never merge by similar text, labels, or channel.
@@ -492,9 +551,7 @@ state and check time, the server's bounded `initialize` instructions and its
 tool names.
 The Device bridge's instructions list the caller's authorized Devices.
 Server names are DNS labels that cannot start with `mailbox-`.
-Apply the Agent CRD with `kubectl apply --server-side`; it is too large for
-client-side apply. The chart ships them in `chart/crds/`, which Helm installs
-once and never upgrades or deletes; upgrades apply them first. Selecting one toggles it in
+Selecting an MCP button toggles it in
 `Task.spec.disabledMCPs`, which the operator sends to a running worker as
 runtime configuration; the worker omits disabled endpoints from the CLI
 configuration from its next turn. `agent_operator` cannot be disabled. It
@@ -506,8 +563,7 @@ the header, while namespace, Agent, Task name and phase
 stay in the Task list instead of a duplicate subtitle.
 Transitional states animate: a working turn shows a typing bubble, a starting
 or stopping worker shows a spinner line, and the Task list dot pulses. Pending
-Send and header actions show a spinner. Non-JSON proxy errors, such as a 504,
-display as readable text with their HTTP status.
+Send and header actions show a spinner.
 The chat composer shows a wakeup instruction as its placeholder and submits
 that instruction when Send is clicked with an empty input.
 The Task header offers Suspend/Resume, which sets `Task.spec.suspend`; the
@@ -530,7 +586,7 @@ worker replacements continue through their existing RetryWorker authorization.
  Stop is shown during
 a working turn and sends a `stop` message on the worker Pod's control queue;
 the worker interrupts only a turn started before the request, reports it as
-stopped and stays resident. The composer offers Queue message and Interrupt and send during a turn. Interrupt
+stopped and exits; the next input starts a fresh worker on the same session. The composer offers Queue message and Interrupt and send during a turn. Interrupt
 and send queues steering before requesting Stop, with the stop timestamp captured
 before publishing so it cannot interrupt a later turn. Each action adds an attributed system line.
 The live bubble centers a spinner and Working with elapsed time from the current
@@ -693,6 +749,13 @@ The chart names its images `<imageRepository>/<name>:latest` by default, with
 `imageRepository` defaulting to `ghcr.io/codemowers`. Skaffold sets it empty
 and replaces the bare names with its builds, including the `image` key of the
 `agent-worker-image` and `agent-mailbox-image` ConfigMaps the operator reads.
+The local `scripts/promote-images.sh` reuses deployed ee-lte-1 image digests
+on ee-west-1, copying only the source Zot pull Secret into the existing harness
+and `agents` namespaces. It preflights platform dependencies and target OIDC
+settings, supports `--dry-run`, creates no namespaces and rebuilds no images.
+Chart `imagePullSecrets` reaches harness, worker and Mailbox Pods directly;
+pull credentials are never attached to ServiceAccounts. The Secret must exist
+in every Agent namespace that uses the promoted images.
 Release charts set `imageDigests` for all six harness images to the final
 multi-architecture manifest digests, so the packaged references are immutable.
 GitHub Actions builds images and the chart on main/master and publishes both
@@ -720,21 +783,16 @@ identity separately from later prompt authors and preserve original source event
 
 ### Workspace and native sessions
 
-Always initialize Git: clone the selected authorized repository or `git init`
-for a scratch Task. Configure global Git user.name/email from agent identity and
+Always initialize Git: clone the selected authorized repository, or start an
+empty repository for a Task without one. Existing checkouts are preserved.
+Build samples, such as lolcatz's Dockerfiles and `skaffold.yaml`, come from the
+Codemowers MCP rather than a checkout. Configure global Git user.name/email from agent identity and
 `pull.rebase=true`. Work on topic branches; do not force-push or push directly
 to main/master. Creating a local checkout does not create a remote; ask before
 selecting/creating one unless the Task already authorizes it.
 If direct push to `codemowers/agent` is denied, advise a fork under the configured
 Git account and a pull request from that fork; ask before creating the fork or
 remote. Do not change repository visibility as a permission workaround.
-
-Seed `specs/<draft-or-task>-<task-prefix>.md`, workspace `AGENTS.md` with relevant
-specification/MCP references, and safe `skaffold.env.example`. Populate actual
-`skaffold.env` from the same CLI defaults, refresh only owned variables each turn,
-preserve unrelated settings and add it to workspace `.gitignore`. Preserve user
-edits and avoid duplicate Task references. Attached draft/reference text is an
-immutable execution ConfigMap file, not an oversized CLI prompt argument.
 
 Retain native Claude/Codex/OpenCode session files on the PVC at stable paths and record the
 session ID early. Task status alone cannot restore a CLI session.
@@ -747,33 +805,48 @@ and history. Full process-memory restore and filesystem snapshots are not needed
 
 The runner uses Ubuntu 26.04 with Node 24.22.0, Git, SSH, Bash, coreutils, find,
 tar, unzip, ripgrep, jq, curl, gh 2.102.0, tea 0.16.0, Helm 3.22.1, Python with
-venv/pip, make and C++ build tools. The forge CLIs and Helm are verified upstream
+venv/pip, make, C++ build tools and Go 1.27.4. The forge CLIs and Helm are verified upstream
 static binaries copied into the runner image; their versions do not come from
 Helm values or Agent specs. Do not mount Alpine/musl tool images onto PATH. Preinstall
 the npm CLIs pinned in `runner/package.json`: Claude Code 2.1.306, Codex 0.163.0 and
 OpenCode 1.19.4, whose platform binary is linked directly. Install Skaffold
 v2.25.0 from its binary release. Workers do not apt-install tools at startup.
 
-Kubectl and Go come from OCI image volumes. Kubectl uses upstream
+Kubectl comes from an OCI image volume; Go is bundled in the runner image. Kubectl uses upstream
 `registry.k8s.io/kubectl:v<server-version>`. The operator reads the API server
 version at startup; an Agent image volume whose reference ends in `/kubectl`
 without a tag gets that version's release tag, such as `v1.36.5` for
 `v1.36.5+k3s1`, while tagged and other tool images stay as written.
 Mount its whole `bin` directory and prepend `/opt/tools/kubectl/bin` to PATH in
 both Pod types; image subpaths must be directories. Neither image embeds kubectl.
-Workers also mount the official Go image's `/usr/local/go` tree at `/opt/tools/go`;
-set GOROOT and PATH for that tree, keep Go caches under the Task PVC and disable
-automatic toolchain downloads. Python project dependencies belong in workspace
+The runner copies `/usr/local/go` from the pinned official Go image. Its entrypoint
+prepends `/usr/local/go/bin` even when an Agent sets PATH for mounted kubectl.
+Automatic Go toolchain downloads are disabled; keep caches under the Task PVC. Python project dependencies belong in workspace
 virtual environments, not the read-only runner root filesystem.
+
+All configured Agents in this checkout use OpenCode with Gemma
+`gemma-4-26B-A4B-it-UD-Q6_K.gguf` at
+`http://llama-gemma-4-26b-q6.llm.svc.cluster.local:8080/v1`. Each Agent
+credential Secret supplies `AGENT_MODEL_API_KEY` for that server.
 
 Agents select hosted Claude or Codex, or OpenCode against an OpenAI-compatible
 server named by `model.baseURL`, such as a llama.cpp server. Freeze choices per
 execution. Use Anthropic credentials for Claude, OpenAI credentials for Codex
 and the server's API key for OpenCode; provider and CLI selection must agree.
+OpenCode loads the bundled live-output plugin, which sends native events through
+the CLI's existing private stdout pipe. Partial
+text and reasoning from the main assistant session stream before parts finish;
+user input, child sessions and tool results are excluded, and completed snapshots
+replace partial text without duplication. Stop closes CLI observation without
+requiring a signal across AppArmor profiles. The worker records the partial
+result and native session, acknowledges the interrupted inputs, then exits
+PID 1 so Kubernetes terminates the CLI and every descendant tool process. A
+follow-up starts a fresh worker from the retained workspace and session. This
+Stop path is shared by Claude, Codex and OpenCode.
 OpenCode requires `baseURL` and a model name, other backends take no
 `baseURL`, and model discovery lists the server's `/models`. The worker passes
 OpenCode its whole configuration (provider `agent`, MCP servers, permissions)
-in `OPENCODE_CONFIG_CONTENT` with project configuration, plugins, autoupdate
+in `OPENCODE_CONFIG_CONTENT` with project configuration, default plugins, autoupdate
 and model catalog fetches disabled, and keeps the key in
 `AGENT_MODEL_API_KEY`. A local server can read a long prompt for many minutes
 before its first byte, so the model's header timeout is three hours and its
@@ -822,9 +895,10 @@ requested public. Forward credentials only to their verified service.
 MCP scopes are layered: Codemowers is global advisory, Driftmower is cluster
 capabilities/readiness, Agent is this execution's namespace facts and reporting.
 Remote machine access uses projected ServiceAccount tokens verified through
-TokenReview. Driftmower's stable machine audience is
-`http://driftmower-mcp.driftmower.svc.cluster.local:3000/mcp`, independent of its
-public browser OAuth resource. Controller probes use controller
+TokenReview. This cluster's Driftmower MCP is
+`http://mcp.driftmower.svc:3000/mcp`. Its ServiceAccount token audience is the
+advertised protected resource,
+`https://mcp.driftmower.ee-lte-1.codemowers.io/mcp`, including for internal calls. Controller probes use controller
 identity; worker bridges reread rotating tokens per request and preserve sessions.
 Never copy personal OAuth credentials or tokens into CLI configuration.
 
@@ -858,11 +932,14 @@ own lifecycle. Missing final reports must remain recoverable from worker output
 and observed exit state; successful exit does not establish acceptance criteria.
 A replacement worker reports a turn its predecessor finished but did not report
 from the PVC receipt, so the operator accepts result times back to the Task's
-creation rather than the Pod's.
+creation rather than the Pod's. Completed receipts older than the Task object
+are acknowledged without importing their responses or applying historical
+credit-exhaustion suspensions, so retained workspaces do not block resume.
 
-Agents may also share a namespace with the harness. The developer role has no
-Secret access apart from `get` on the Kaniko push Secret, which Skaffold checks
-before mounting it. When an Agent sets `spec.resourcePrefix`, the cluster's
+Agents may also share a namespace with the harness, but developer grants belong
+only in project namespaces: the shared `developer` role includes Secret access.
+Skaffold checks the Kaniko push Secret before mounting it. When an Agent sets
+`spec.resourcePrefix`, the cluster's
 `agent-resource-prefix` admission policy, which takes the Agents of the
 request's namespace as parameters, confines its worker ServiceAccount within
 the Agent's own namespace to resources with that prefix: create, update,
@@ -875,11 +952,12 @@ Agent without `resourcePrefix`, are decided by plain, namespace-scoped RBAC,
 so an admin Agent such as `krtek` needs only its cluster-admin binding.
 
 `codemowers.io/created-by` creator annotations are immutable after creation.
-The workspace instructions tell confined workers to use their prefix.
-Supporting worker RBAC covers approved namespaced workloads/platform offerings
-(OIDC, S3, CNPG, Dragonfly, RabbitMQ, Redpanda, OpenSearch, Elasticsearch, EMQX,
-MongoDB), certificates, generated Secrets, monitoring and snapshots. There is no
-cluster-wide CRD/Namespace access or general Secret permission for build discovery.
+The worker rules tell confined workers to use their prefix.
+Developer workers use the platform-owned `developer` ClusterRole, shared with
+human developers and bound only in approved project namespaces. Its explicit
+rules govern available platform APIs; project Secrets, workload exec and
+port-forward are included. A namespace RoleBinding does not grant cluster-wide
+CRD, Node or Namespace reads, even if the ClusterRole lists those resources.
 Discover schemas through Driftmower and separately check intended operations.
 Do not add RBAC without explicit user direction. Existing workload exec/attach
 permission is not permission to introduce Pod-exec diagnostic endpoints.

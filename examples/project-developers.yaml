@@ -1,0 +1,71 @@
+# Shared platform developer role: human developers and Agents use the same
+# permissions. Human bindings are owned by platform configuration.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: matmlazi-developer
+  namespace: demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer
+subjects:
+- kind: ServiceAccount
+  name: agent-worker-matmlazi
+  namespace: agents
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: matmlazi-developer
+  namespace: vt
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer
+subjects:
+- kind: ServiceAccount
+  name: agent-worker-matmlazi
+  namespace: agents
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: matmlazi-developer
+  namespace: planner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer
+subjects:
+- kind: ServiceAccount
+  name: agent-worker-matmlazi
+  namespace: agents
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vaaltech-developer
+  namespace: vt
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer
+subjects:
+- kind: ServiceAccount
+  name: agent-worker-vaaltech
+  namespace: agents
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vaaltech-developer
+  namespace: planner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: developer
+subjects:
+- kind: ServiceAccount
+  name: agent-worker-vaaltech
+  namespace: agents

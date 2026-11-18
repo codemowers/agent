@@ -1,4 +1,3 @@
-// Package controller implements the Agent and Task reconcilers.
 package controller
 
 import (
@@ -23,7 +22,6 @@ import (
 )
 
 // AMQPManager is the subset of rabbitmq.Manager used by the reconcilers.
-// Defined as an interface so tests can substitute a stub and main.go can pass nil.
 type AMQPManager interface {
 	DeclareQueue(name string) error
 	QueueDepth(name string) (int, error)
@@ -46,7 +44,6 @@ type EventConsumer struct {
 
 // Start connects to RabbitMQ and runs the consume loop until ctx is done.
 // Reconnects with exponential backoff on failure.
-// Implements manager.Runnable so it can be added to the controller-runtime manager.
 func (c *EventConsumer) Start(ctx context.Context) error {
 	logger := log.FromContext(ctx).WithName("consumer")
 	backoff := time.Second
@@ -104,7 +101,6 @@ func (c *EventConsumer) dial() (*amqp.Connection, *amqp.Channel, error) {
 		conn.Close()
 		return nil, nil, err
 	}
-	// QoS: process one message at a time so we don't pile up unacked work.
 	if err := ch.Qos(1, 0, false); err != nil {
 		ch.Close()
 		conn.Close()

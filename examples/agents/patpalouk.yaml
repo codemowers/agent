@@ -14,28 +14,27 @@ spec:
       serviceAccountName: agent-worker-patpalouk
       automountServiceAccountToken: false
       securityContext:
-        fsGroup: 65534
+        fsGroup: 1000
       containers:
       - name: worker
         securityContext:
           readOnlyRootFilesystem: true
           allowPrivilegeEscalation: false
           runAsNonRoot: true
-          runAsUser: 65534
-        env:
-          # Mat's Slack user token; Pat reads and posts as Mat.
-          - name: SLACK_TOKEN
-            valueFrom:
-              secretKeyRef:
-                name: mat-slack-token
-                key: user-token
+          runAsUser: 1000
+          runAsGroup: 1000
+          capabilities:
+            drop: [ALL]
   # Keys of patpalouk-credentials reach the worker as environment variables:
-  # ANTHROPIC_API_KEY for the model and GH_TOKEN for GitHub.
+  # AGENT_MODEL_API_KEY for the model, GH_TOKEN for GitHub and SLACK_TOKEN
+  # for Slack (Pat reads and posts as Mat).
   credentialSecretRef:
     name: patpalouk-credentials
   # No volumeClaimTemplates — tasks are stateless; no PVCs created.
   model:
-    backend: claude
+    backend: opencode
+    name: gemma-4-26B-A4B-it-UD-Q6_K.gguf
+    baseURL: http://llama-gemma-4-26b-q6.llm.svc.cluster.local:8080/v1
   gitProviders:
     - type: github
       serverURL: https://github.com

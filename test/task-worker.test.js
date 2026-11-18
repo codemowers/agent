@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {mkdtemp, mkdir, readFile, writeFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {EventEmitter} from 'node:events';
+import {EventEmitter, once} from 'node:events';
+import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {stoppedSummary, scopeQuestion, serveControl} from '../src/task-worker.js';
 import {DatabaseSync} from 'node:sqlite';
-import {seedTaskContext, syncTaskObjective, nativeSessionExists, brokerConnect, boundedTail, codexMcpArgs, mcpToolCalls, toolArguments, opencodeConfig, codexSessionModel, creditExhausted} from '../src/task-worker.js';
+import {workspace, cliOutput, contextTokens, spawnWithInputFile, workerRules, contextLimit, nativeSessionExists, brokerConnect, boundedTail, codexMcpArgs, mcpToolCalls, toolArguments, opencodeConfig, codexSessionModel, creditExhausted} from '../src/task-worker.js';
 
 test('Turn text keeps its end within the byte bound', () => {
   assert.equal(boundedTail('short'), 'short');
@@ -15,79 +18,47 @@ test('Turn text keeps its end within the byte bound', () => {
   assert.ok(tail.startsWith('…ä') && tail.endsWith('conclusion'));
 });
 
-test('Task context preserves edits and native session recovery sees retained state', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agent-task-worker-'));
-  const previousName = process.env.TASK_NAME;
-  const previousAgent = process.env.AGENT_NAME;
-  process.env.TASK_NAME = 'test-task';
-  process.env.AGENT_NAME = 'developer';
-  try {
-    const repo = join(root, 'repo');
-    await mkdir(repo);
-    await seedTaskContext(repo, {type: 'objective', body: 'Build the thing'});
-    await writeFile(join(repo, 'specs', 'task-test-task.md'), 'Edited by user\n');
-    await seedTaskContext(repo, {type: 'objective', body: 'Old objective replayed'});
-    assert.equal(await readFile(join(repo, 'specs', 'task-test-task.md'), 'utf8'), 'Edited by user\n');
-    assert.match(await readFile(join(repo, 'AGENTS.md'), 'utf8'), /topic branch/);
+test('stopped transcripts preserve the stop notice within the UTF-8 API bound', () => {
+  const text = stoppedSummary('ä'.repeat(5000) + 'end');
+  assert.ok(Buffer.byteLength(text) <= 8000);
+  assert.ok(text.startsWith('Turn stopped on user request.'));
+  assert.ok(text.endsWith('end'));
+  assert.equal(stoppedSummary('No final report'), 'Turn stopped on user request.');
+});
 
-    const session = join(root, 'home', '.claude', 'projects', 'repo', 'session-1.jsonl');
+test('Worker rules lead with the Agent role and keep repository docs out of the assignment', () => {
+  const saved = {...process.env};
+  Object.assign(process.env, {TASK_NAME: 'triage', TASK_NAMESPACE: 'agents', AGENT_NAME: 'krtek',
+    AGENT_INSTRUCTIONS: 'You administer the cluster.', AGENT_RESOURCE_PREFIX: 'krtek-'});
+  try {
+    const rules = workerRules();
+    assert.match(rules, /^You are krtek, working on Task agents\/triage\. You administer the cluster\./);
+    assert.match(rules, /reference material, not tasks/);
+    assert.match(rules, /krtek-\*/);
+  } finally { process.env = saved; }
+});
+
+test('Native session recovery sees retained state', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-task-worker-'));
+  try {
     await mkdir(join(root, 'home', '.claude', 'projects', 'repo'), {recursive: true});
-    await writeFile(session, '');
+    await writeFile(join(root, 'home', '.claude', 'projects', 'repo', 'session-1.jsonl'), '');
     assert.equal(await nativeSessionExists(root, 'claude', 'session-1'), true);
     assert.equal(await nativeSessionExists(root, 'claude', 'missing'), false);
-  } finally {
-    if (previousName === undefined) delete process.env.TASK_NAME; else process.env.TASK_NAME = previousName;
-    if (previousAgent === undefined) delete process.env.AGENT_NAME; else process.env.AGENT_NAME = previousAgent;
-    await rm(root, {recursive: true, force: true});
-  }
+  } finally { await rm(root, {recursive: true, force: true}); }
 });
 
-test('Objective edits replace the Task spec once and keep the replaced spec', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agent-task-objective-'));
-  const previousName = process.env.TASK_NAME;
-  process.env.TASK_NAME = 'triage';
+test('Context ceiling defaults per backend and accepts an override', () => {
+  const saved = process.env.AGENT_CONTEXT_TOKENS;
   try {
-    const repo = join(root, 'repo');
-    await mkdir(repo);
-    const spec = join(repo, 'specs', 'task-triage.md');
-    const previous = join(repo, 'specs', 'task-triage.previous.md');
-    // A new Task writes the spec without announcing a change.
-    assert.equal(await syncTaskObjective(root, repo, 'Use GitHub issues'), false);
-    assert.equal(await readFile(spec, 'utf8'), '# Task objective\n\nUse GitHub issues\n');
-    // Restarts with the same objective keep the worker's edits.
-    await writeFile(spec, 'Edited notes\n');
-    assert.equal(await syncTaskObjective(root, repo, 'Use GitHub issues'), false);
-    assert.equal(await readFile(spec, 'utf8'), 'Edited notes\n');
-    // An edited objective replaces the spec and keeps the old one beside it.
-    assert.equal(await syncTaskObjective(root, repo, 'Use Linear'), true);
-    assert.equal(await readFile(spec, 'utf8'), '# Task objective\n\nUse Linear\n');
-    assert.equal(await readFile(previous, 'utf8'), 'Edited notes\n');
-    assert.equal(await syncTaskObjective(root, repo, 'Use Linear'), false);
-  } finally {
-    if (previousName === undefined) delete process.env.TASK_NAME; else process.env.TASK_NAME = previousName;
-    await rm(root, {recursive: true, force: true});
-  }
-});
-
-test('A workspace seeded before objective tracking adopts an edited objective', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'agent-task-objective-'));
-  const previousName = process.env.TASK_NAME;
-  const previousAgent = process.env.AGENT_NAME;
-  process.env.TASK_NAME = 'triage';
-  process.env.AGENT_NAME = 'admin';
-  try {
-    const repo = join(root, 'repo');
-    await mkdir(repo);
-    await seedTaskContext(repo, {type: 'objective', body: 'Use GitHub issues'});
-    assert.equal(await syncTaskObjective(root, repo, 'Use GitHub issues'), false);
-    await rm(join(root, 'objective.json'));
-    assert.equal(await syncTaskObjective(root, repo, 'Use Linear'), true);
-    assert.equal(await readFile(join(repo, 'specs', 'task-triage.md'), 'utf8'), '# Task objective\n\nUse Linear\n');
-  } finally {
-    if (previousName === undefined) delete process.env.TASK_NAME; else process.env.TASK_NAME = previousName;
-    if (previousAgent === undefined) delete process.env.AGENT_NAME; else process.env.AGENT_NAME = previousAgent;
-    await rm(root, {recursive: true, force: true});
-  }
+    delete process.env.AGENT_CONTEXT_TOKENS;
+    assert.equal(contextLimit('opencode'), 65536);
+    assert.equal(contextLimit('claude'), 200000);
+    process.env.AGENT_CONTEXT_TOKENS = '150000';
+    assert.equal(contextLimit('claude'), 150000);
+    process.env.AGENT_CONTEXT_TOKENS = '10';
+    assert.equal(contextLimit('opencode'), 65536);
+  } finally { if (saved === undefined) delete process.env.AGENT_CONTEXT_TOKENS; else process.env.AGENT_CONTEXT_TOKENS = saved; }
 });
 
 test('Worker logs in to RabbitMQ with its rotating ServiceAccount token', async () => {
@@ -143,6 +114,7 @@ test('OpenCode gets the model server and MCPs without the key', () => {
   assert.deepEqual(config.provider.agent.options, {baseURL: 'http://llama:8080/v1', apiKey: '{env:AGENT_MODEL_API_KEY}',
     headerTimeout: 10800000, chunkTimeout: 3600000});
   assert.deepEqual(config.mcp, {agent_operator: {type: 'remote', url: 'http://127.0.0.1:1234/mcp', enabled: true, timeout: 600000}});
+  assert.deepEqual(config.provider.agent.models['gemma.gguf'].limit, {context: 65536, output: 8192});
 });
 
 test('OpenCode sessions are found in its database', async () => {
@@ -183,4 +155,92 @@ test('Codex reports the model of its latest turn from the session file', async (
 test('Provider credit failures exclude transient limits and connectivity errors', () => {
   for (const message of ['Credit balance is too low', 'insufficient_quota', 'insufficient credits', 'billing_hard_limit_reached', 'You exceeded your current quota']) assert.equal(creditExhausted(message), true, message);
   for (const message of ['rate_limit_error', 'Too many requests', 'Connection timed out', 'overloaded_error', 'invalid_api_key']) assert.equal(creditExhausted(message), false, message);
+});
+
+
+test('Native CLI stdin preserves a queued prompt larger than the OS argument limit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-large-prompt-'));
+  try {
+    const prompt = 'Queued alert: ä\n'.repeat(50000);
+    const input = join(root, 'prompt.txt');
+    await writeFile(input, prompt, {mode: 0o600});
+    const child = spawnWithInputFile(process.execPath, ['--input-type=module', '-e',
+      "import {readFileSync} from 'node:fs'; import {createHash} from 'node:crypto'; process.stdout.write(createHash('sha256').update(readFileSync(0)).digest('hex'));"], input, {cwd: root});
+    const output = [];
+    child.stdout.on('data', chunk => output.push(chunk));
+    const [code] = await once(child, 'close');
+    assert.equal(code, 0);
+    assert.equal(Buffer.concat(output).toString(), createHash('sha256').update(prompt).digest('hex'));
+  } finally { await rm(root, {recursive: true, force: true}); }
+});
+
+test('Stop finishes CLI observation promptly even when the subprocess cannot be signaled', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-stop-'));
+  let child, output;
+  try {
+    const input = join(root, 'prompt.txt'); await writeFile(input, 'Prompt');
+    child = spawnWithInputFile(process.execPath, ['-e', "console.log('partial answer');setInterval(()=>{},1000)"], input, {cwd: root});
+    const controller = new AbortController(); output = cliOutput(child, controller.signal);
+    const received = [];
+    for await (const line of output.lines) { received.push(line); controller.abort(); }
+    assert.deepEqual(received, ['partial answer']);
+    assert.equal(await output.exitCode(), 0);
+    assert.equal(child.exitCode, null, 'cancellation must not depend on subprocess exit');
+  } finally {
+    output?.close();
+    if (child?.exitCode === null) { child.kill('SIGKILL'); await once(child, 'close'); }
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+
+test('Context size includes separate cached input without double-counting Codex cache', () => {
+  assert.equal(contextTokens('opencode', {input_tokens: 100, cache_read_input_tokens: 200, cache_creation_input_tokens: 50}), 350);
+  assert.equal(contextTokens('claude', {input_tokens: 100, cache_read_input_tokens: 200}), 300);
+  assert.equal(contextTokens('codex', {input_tokens: 300, cached_input_tokens: 200}), 300);
+  assert.equal(contextTokens('opencode', {}), undefined);
+  assert.equal(contextTokens('opencode', {input_tokens: 0}), 0);
+});
+
+
+test('Fresh workspace setup starts an empty repository without a configured one', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-workspace-'));
+  const saved = {...process.env};
+  try {
+    process.env.HOME = join(root, 'home');
+    process.env.AGENT_NAME = 'developer';
+    delete process.env.AGENT_REPOSITORY;
+    const calls = [];
+    const command = async (name, args) => { calls.push(args[0]); execFileSync(name, args, {env: process.env, stdio: 'pipe'}); };
+    const repo = await workspace(root, 'test-task', command);
+    assert.ok(!calls.includes('clone'));
+    assert.match(await readFile(join(repo, '.git', 'HEAD'), 'utf8'), /task\/test-task/);
+    assert.ok((await readFile(join(root, 'home', '.gitconfig'), 'utf8')).includes('[user]'));
+    calls.length = 0;
+    await workspace(root, 'test-task', command);
+    assert.ok(!calls.includes('init'));
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+    Object.assign(process.env, saved);
+    await rm(root, {recursive: true, force: true});
+  }
+});
+
+test('vague objectives request scope, including editable MCP context', () => {
+  for (const body of ['Test', 'Goal:\nTest\n\nAvailable MCP servers:\n- browser: browser tools', '']) {
+    assert.match(scopeQuestion({type: 'objective', body}), /What should I test or change/);
+  }
+  assert.equal(scopeQuestion({type: 'objective', body: 'Test login using the browser and report failures'}), '');
+  assert.equal(scopeQuestion({type: 'chat', body: 'Test'}), '');
+});
+
+test('a slow MCP probe cannot block Stop on the control queue', async () => {
+  const controller = new AbortController(); let stopped = false, ready = false, acked = 0;
+  const messages = [{type: 'mcp_probe', podUid: 'pod', messageId: 'a'.repeat(32)}, {type: 'stop', podUid: 'pod', receivedAt: 42}];
+  const channel = {assertQueue: async () => {}, get: async () => ({content: Buffer.from(JSON.stringify(messages.shift()))}),
+    ack: () => { acked++; }, deleteQueue: async () => {}, close: async () => {}};
+  await serveControl({createChannel: async () => channel}, 'task', 'pod', controller.signal,
+    value => { stopped = value; controller.abort(); }, '/unused', () => { ready = true; },
+    {probe: () => new Promise(() => {}), prompt: async () => {}});
+  assert.equal(ready, true); assert.equal(stopped, 42); assert.equal(acked, 2);
 });

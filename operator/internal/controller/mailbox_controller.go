@@ -25,8 +25,9 @@ import (
 
 type MailboxReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
-	Image  string
+	Scheme           *runtime.Scheme
+	Image            string
+	ImagePullSecrets []corev1.LocalObjectReference
 	// AMQPURL is the broker address without credentials; the IMAP container
 	// logs in with a projected publisher token.
 	AMQPURL string
@@ -228,7 +229,18 @@ func (r *MailboxReconciler) mailboxPod(mailbox *agentsv1alpha1.Mailbox, caller s
 		}
 	}
 	if pod != nil {
-		pod.Annotations = map[string]string{"codemowers.ai/mailbox-config-hash": mailboxConfigHash(mailbox, r.Image, r.AMQPURL, caller)}
+		pulls := withImagePullSecrets(pod.Spec.ImagePullSecrets, r.ImagePullSecrets)
+		config := mailboxConfigHash(mailbox, r.Image, r.AMQPURL, caller)
+		if len(pulls) > 0 {
+			data, _ := json.Marshal(struct {
+				Base        string
+				PullSecrets []corev1.LocalObjectReference
+			}{config, pulls})
+			sum := sha256.Sum256(data)
+			config = hex.EncodeToString(sum[:])
+		}
+		pod.Spec.ImagePullSecrets = pulls
+		pod.Annotations = map[string]string{"codemowers.ai/mailbox-config-hash": config}
 		pod.Spec.ServiceAccountName = MailboxServiceAccount
 		pod.Spec.Containers = append(pod.Spec.Containers, r.mcpContainer(mailbox, caller))
 		// The token reaches only the mcp container, unlike automounting.

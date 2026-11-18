@@ -70,20 +70,18 @@ type AgentSpec struct {
 	// it, such as ANTHROPIC_API_KEY, GH_TOKEN and MCP_<NAME>_TOKEN, unless a
 	// credentialKeyRef selects another key of the same Secret.
 	CredentialSecretRef CredentialSecretRef `json:"credentialSecretRef"`
-	// Instructions describes the Agent's role to its workers and leads every
-	// turn's prompt; changes reach the next worker Pod.
+	// Instructions describes the Agent's role to its workers. They lead the
+	// first prompt of each native session and the next prompt after a change.
 	// +kubebuilder:validation:MaxLength=4096
 	Instructions string `json:"instructions,omitempty"`
 	// Resources is copied to each new Task and controls the worker container's
 	// requests and limits. If absent, the worker template resources are used.
 	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
 
-	// Template is the pod template for worker pods, identical in structure to
-	// Deployment/StatefulSet spec.template. template.spec is corev1.PodSpec;
-	// template.metadata carries pod-level labels and annotations. The operator:
+	// Template is the worker Pod template. The operator:
 	//   - deep-copies template and appends workspace PVC and credential volumes
 	//   - supplies task, model and broker environment to the container named worker
-	//   - sets the worker image from the operator deployment's AGENT_WORKER_IMAGE
+	//   - sets the worker image from the agent-worker-image ConfigMap
 	//   - enforces restartPolicy=Never and hostUsers=false
 	//   - defaults serviceAccountName to "agent-worker-<Agent name>" when empty
 	// +kubebuilder:validation:XValidation:rule="has(self.spec)",message="template.spec is required"
@@ -92,9 +90,8 @@ type AgentSpec struct {
 	// Model selects the AI backend and its credential secret.
 	Model ModelSpec `json:"model"`
 
-	// VolumeClaimTemplates is analogous to StatefulSet's volumeClaimTemplates.
-	// The operator stamps one PVC per Task per entry, using metadata.name as the
-	// volume name and PVC name suffix. Mount by name from podSpec.containers[*].volumeMounts.
+	// VolumeClaimTemplates become one PVC per Task per entry, mounted by
+	// metadata.name.
 	VolumeClaimTemplates []VolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
 
 	// GitProviders lists the forges workers use. Each provider reads its token
@@ -205,9 +202,10 @@ func MailboxResourceName(mailbox string) string {
 type MCPEndpoint struct {
 	// Name identifies the server in CLI tool names, probe results and
 	// Task.spec.disabledMCPs.
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	TokenFile string `json:"tokenFile,omitempty"`
+	Name        string `json:"name"`
+	URL         string `json:"url"`
+	Description string `json:"description,omitempty"`
+	TokenFile   string `json:"tokenFile,omitempty"`
 	// TokenEnv names the worker environment variable holding the bearer token.
 	TokenEnv string `json:"tokenEnv,omitempty"`
 }
@@ -218,13 +216,15 @@ type MCPEndpoint struct {
 func WorkerMCPEndpoints(harnessNamespace, namespace string, servers []MCPEndpoint, mailboxes []string) []MCPEndpoint {
 	endpoints := make([]MCPEndpoint, 0, len(servers)+len(mailboxes)+1)
 	endpoints = append(endpoints, MCPEndpoint{Name: "agent_operator",
-		URL:       OperatorMCPURL(harnessNamespace),
-		TokenFile: WorkerTokenDir + "/agent_operator"})
+		URL:         OperatorMCPURL(harnessNamespace),
+		Description: "Manage this Agent's Tasks: set a title, report progress, and read or create Tasks. Task lifecycle tools do not define the work to perform.",
+		TokenFile:   WorkerTokenDir + "/agent_operator"})
 	endpoints = append(endpoints, servers...)
 	// Each Mailbox Pod serves its own MCP and still checks RBAC per call.
 	for _, mailbox := range mailboxes {
 		endpoints = append(endpoints, MCPEndpoint{Name: "mailbox-" + mailbox,
-			URL: MailboxMCPURL(mailbox, namespace), TokenFile: WorkerTokenDir + "/mcp/mailbox-" + mailbox})
+			URL: MailboxMCPURL(mailbox, namespace), TokenFile: WorkerTokenDir + "/mcp/mailbox-" + mailbox,
+			Description: "Read this Agent's mail and send messages when the task calls for it."})
 	}
 	return endpoints
 }
@@ -382,7 +382,6 @@ type TaskSpec struct {
 	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
 
 	// Suspend stops the current worker and prevents a new one from starting.
-	// Analogous to CronJob suspend.
 	// +kubebuilder:default=false
 	Suspend bool `json:"suspend,omitempty"`
 
@@ -500,7 +499,14 @@ type TaskStatus struct {
 	// +kubebuilder:validation:MaxLength=160
 	TurnID        string       `json:"turnId,omitempty"`
 	TurnStartedAt *metav1.Time `json:"turnStartedAt,omitempty"`
-	Phase         TaskPhase    `json:"phase,omitempty"`
+	// TurnPromptBytes is the current turn's initial CLI prompt size, available
+	// before the backend reports token usage.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000000000
+	TurnPromptBytes *int64 `json:"turnPromptBytes,omitempty"`
+	// TurnProgress checkpoints the latest visible transcript, including an interrupted turn.
+	TurnProgress *TaskTurnProgress `json:"turnProgress,omitempty"`
+	Phase        TaskPhase         `json:"phase,omitempty"`
 	// Activity is reported by the current worker and reconciled on Pod exit.
 	// +kubebuilder:validation:Enum=starting;working;idle;stopped
 	Activity       string            `json:"activity,omitempty"`
@@ -563,7 +569,7 @@ type MCPEndpointStatus struct {
 	State string `json:"state"`
 	// +kubebuilder:validation:MaxLength=120
 	Detail string `json:"detail,omitempty"`
-	// ServerTitle is the server's own serverInfo.title.
+	// ServerTitle is serverInfo.title, or the formatted implementation name.
 	// +kubebuilder:validation:MaxLength=64
 	ServerTitle string `json:"serverTitle,omitempty"`
 	// Instructions is the server's bounded initialize instructions text.
@@ -577,6 +583,8 @@ type MCPEndpointStatus struct {
 
 // TaskMessage is one bounded, displayable turn in a Task conversation.
 type TaskMessage struct {
+	// Partial identifies a checkpoint replaced by the final result of the same turn.
+	Partial bool `json:"partial,omitempty"`
 	// DeliveryState is queued until the worker starts the turn containing this input.
 	// +kubebuilder:validation:Enum=queued;delivered
 	DeliveryState string `json:"deliveryState,omitempty"`
@@ -598,8 +606,53 @@ type TaskMessage struct {
 	CreatedAt metav1.Time `json:"createdAt"`
 }
 
+// TaskTurnProgress bounds the most recent turn's visible text and activity.
+// Ordinary text is also checkpointed into conversation; activity is retained
+// only for this latest turn to keep the Task object small.
+type TaskTurnProgress struct {
+	// +kubebuilder:validation:MaxLength=160
+	ID string `json:"id"`
+	// +kubebuilder:validation:MaxLength=8000
+	Content string `json:"content"`
+	// +kubebuilder:validation:MaxLength=8000
+	Thinking string `json:"thinking,omitempty"`
+	// +kubebuilder:validation:MaxItems=30
+	Tools []TaskToolCall `json:"tools,omitempty"`
+	// +kubebuilder:validation:Enum=claude;codex;opencode
+	Backend string `json:"backend,omitempty"`
+	// +kubebuilder:validation:MaxLength=200
+	Model string `json:"model,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000000000
+	PromptBytes *int64 `json:"promptBytes,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000000000
+	ContextTokens *int64      `json:"contextTokens,omitempty"`
+	UpdatedAt     metav1.Time `json:"updatedAt"`
+}
+
+type TaskToolCall struct {
+	// +kubebuilder:validation:MaxLength=64
+	Server string `json:"server"`
+	// +kubebuilder:validation:MaxLength=128
+	Tool string `json:"tool"`
+	// +kubebuilder:validation:MaxLength=600
+	Args string `json:"args,omitempty"`
+	// +kubebuilder:validation:Enum=running;done;failed
+	Status string `json:"status"`
+}
+
 // TurnMetrics contains measurements for one completed CLI turn.
 type TurnMetrics struct {
+	// PromptBytes is the initial CLI prompt size, not a token estimate.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000000000
+	PromptBytes *int64 `json:"promptBytes,omitempty"`
+	// ContextTokens is the latest model request's input including cached tokens,
+	// rather than cumulative input usage across the turn.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1000000000000
+	ContextTokens *int64 `json:"contextTokens,omitempty"`
 	// +kubebuilder:validation:Minimum=0
 	DurationMs *int64 `json:"durationMs,omitempty"`
 	// +kubebuilder:validation:Minimum=0

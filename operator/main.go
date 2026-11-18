@@ -160,13 +160,20 @@ func main() {
 		ctrl.Log.Error(err, "derive kubectl image tag")
 		os.Exit(1)
 	}
+	pullSecrets := []corev1.LocalObjectReference{}
+	for _, name := range strings.Split(os.Getenv("AGENT_IMAGE_PULL_SECRETS"), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			pullSecrets = append(pullSecrets, corev1.LocalObjectReference{Name: name})
+		}
+	}
 	if err := (&controller.TaskReconciler{
-		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
-		AMQP:        amqpMgr,
-		AMQPURL:     workerAMQPURL(amqpURL),
-		WorkerImage: os.Getenv("AGENT_WORKER_IMAGE"),
-		KubectlTag:  kubectlTag,
+		Client:           mgr.GetClient(),
+		Scheme:           mgr.GetScheme(),
+		AMQP:             amqpMgr,
+		AMQPURL:          workerAMQPURL(amqpURL),
+		WorkerImage:      os.Getenv("AGENT_WORKER_IMAGE"),
+		ImagePullSecrets: pullSecrets,
+		KubectlTag:       kubectlTag,
 		// Only the Pod's metadata.namespace fieldRef supplies this.
 		HarnessNamespace: os.Getenv("POD_NAMESPACE"),
 	}).SetupWithManager(mgr); err != nil {
@@ -176,6 +183,7 @@ func main() {
 	if err := (&controller.MailboxReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
 		Image: os.Getenv("AGENT_MAILBOX_IMAGE"), AMQPURL: workerAMQPURL(amqpURL),
+		ImagePullSecrets: pullSecrets,
 	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up Mailbox controller")
 		os.Exit(1)
@@ -204,26 +212,31 @@ func main() {
 		os.Exit(1)
 	}
 	if err := mgr.Add(&api.Handler{
-		Client:           mgr.GetClient(),
-		APIReader:        mgr.GetAPIReader(),
-		Events:           events,
-		AMQP:             amqpMgr,
-		Addr:             apiAddr,
-		MCPAddr:          mcpAddr,
-		WakeAddr:         wakeAddr,
-		HarnessNamespace: os.Getenv("POD_NAMESPACE"),
-		Waker:            consumer,
-		AccessReviews:    clientset,
-		Verifier:         verifier,
-		Reviewer:         api.NewSubjectAccessReviewer(clientset),
-		TokenReviews:     authenticationclient.NewForConfigOrDie(mgr.GetConfig()),
-		WebhookOrigin:    os.Getenv("AGENT_WEBHOOK_ORIGIN"),
-		WebhookEnabled:   os.Getenv("AGENT_WEBHOOK_ENABLED") != "false",
-		DevicesEnabled:   os.Getenv("AGENT_DEVICES_ENABLED") != "false",
-		Issuer:           issuer,
-		ClientID:         clientID,
-		Origin:           origin,
-		RedirectURI:      redirectURI[0],
+		Client:                 mgr.GetClient(),
+		APIReader:              mgr.GetAPIReader(),
+		Events:                 events,
+		AMQP:                   amqpMgr,
+		Addr:                   apiAddr,
+		MCPAddr:                mcpAddr,
+		WakeAddr:               wakeAddr,
+		HarnessNamespace:       os.Getenv("POD_NAMESPACE"),
+		PodIP:                  os.Getenv("POD_IP"),
+		Waker:                  consumer,
+		AccessReviews:          clientset,
+		Verifier:               verifier,
+		Reviewer:               api.NewSubjectAccessReviewer(clientset),
+		TokenReviews:           authenticationclient.NewForConfigOrDie(mgr.GetConfig()),
+		WebhookOrigin:          os.Getenv("AGENT_WEBHOOK_ORIGIN"),
+		WebhookEnabled:         os.Getenv("AGENT_WEBHOOK_ENABLED") != "false",
+		MCPClientID:            os.Getenv("OIDC_MCP_CLIENT_ID"),
+		PublicBrowserNamespace: os.Getenv("AGENT_PUBLIC_BROWSER_NAMESPACE"),
+		PublicBrowserName:      os.Getenv("AGENT_PUBLIC_BROWSER_NAME"),
+		PublicFeedsEnabled:     os.Getenv("AGENT_PUBLIC_FEEDS_ENABLED") == "true",
+		DevicesEnabled:         os.Getenv("AGENT_DEVICES_ENABLED") != "false",
+		Issuer:                 issuer,
+		ClientID:               clientID,
+		Origin:                 origin,
+		RedirectURI:            redirectURI[0],
 	}); err != nil {
 		ctrl.Log.Error(err, "unable to add API server")
 		os.Exit(1)

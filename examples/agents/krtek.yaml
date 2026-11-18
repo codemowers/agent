@@ -26,9 +26,12 @@ spec:
           allowPrivilegeEscalation: false
           runAsNonRoot: true
           runAsUser: 1000
+          runAsGroup: 1000
+          capabilities:
+            drop: [ALL]
         env:
           - name: PATH
-            value: /opt/tools/kubectl/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            value: /opt/tools/kubectl/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         volumeMounts:
           - name: workspace
             mountPath: /workspace
@@ -57,8 +60,8 @@ spec:
   # the llama.cpp server's --api-key.
   model:
     backend: opencode
-    name: gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf
-    baseURL: http://llama.llm.svc.cluster.local:8080/v1
+    name: gemma-4-26B-A4B-it-UD-Q6_K.gguf
+    baseURL: http://llama-gemma-4-26b-q6.llm.svc.cluster.local:8080/v1
   gitProviders:
     - type: github
       serverURL: https://github.com

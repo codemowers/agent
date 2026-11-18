@@ -7,10 +7,14 @@ metadata:
   namespace: agents
 spec:
   agentRef: krtek
+  # Webhooks wake this conversation; current state is queried from Alertmanager.
+  coalesceSeconds: 3600
   routingKeys:
     - http://am.ee-lte-1.codemowers.io
   objective: >-
-    Triage incoming alerts in this durable conversation. Use the available
+    Treat Alertmanager webhooks as wake-up signals and query the complete current
+    Alertmanager state rather than treating the notification sample as exhaustive.
+    Triage alerts in this durable conversation. Use the available
     cluster MCP to identify the affected environment and investigate current
     evidence. Correlate firing and resolved notifications, and distinguish
     persistent actionable faults from transient noise. Check related Tasks,

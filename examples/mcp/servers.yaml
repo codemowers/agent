@@ -6,6 +6,12 @@ apiVersion: codemowers.ai/v1alpha1
 kind: ClusterMCPServer
 metadata:
   name: codemowers
+  annotations:
+    kubernetes.io/description: >-
+      General engineering guidance for development, testing, container builds,
+      Skaffold and deployment. Read the index and relevant sections when the
+      requested work needs those decisions. This service has no cluster access;
+      its examples and conventions do not define the task's objective.
 spec:
   url: https://mcp.codemowers.io/mcp
 ---
@@ -13,10 +19,19 @@ apiVersion: codemowers.ai/v1alpha1
 kind: ClusterMCPServer
 metadata:
   name: driftmower
+  annotations:
+    codemowers.ai/public-url: https://mcp.driftmower.ee-lte-1.codemowers.io/mcp
+    codemowers.ai/client-config-url: https://mcp.driftmower.ee-lte-1.codemowers.io/api/client-config
+    codemowers.ai/oauth-client-id: driftmower.mcp
+    kubernetes.io/description: >-
+      Discover this cluster's identity, capabilities, admission policies, schemas,
+      access, workloads, image findings, logs and metrics. Check current facts and
+      exact operation access before requested cluster changes. Calls use the
+      worker's own Kubernetes permissions.
 spec:
-  url: http://driftmower-mcp.driftmower.svc.cluster.local:3000/mcp
-  # Driftmower's own audience contract predates <service>.<namespace>.
-  audience: http://driftmower-mcp.driftmower.svc.cluster.local:3000/mcp
+  url: http://mcp.driftmower.svc:3000/mcp
+  # Driftmower verifies its public protected-resource audience on every transport.
+  audience: https://mcp.driftmower.ee-lte-1.codemowers.io/mcp
 ---
 # The developer's shared browser in demo; see ../browser/README.md.
 apiVersion: codemowers.ai/v1alpha1
@@ -24,6 +39,13 @@ kind: MCPServer
 metadata:
   name: browser
   namespace: agents
+  annotations:
+    codemowers.ai/public-url: https://dashboard.codemowers-agent-system.ee-lte-1.codemowers.io/mcp/browser
+    codemowers.ai/client-config-url: https://dashboard.codemowers-agent-system.ee-lte-1.codemowers.io/mcp/client-config
+    kubernetes.io/description: >-
+      Use Chromium to inspect pages, capture screenshots and verify requested UI
+      behavior. The browser runs in demo with scoped network access. Browser
+      access does not authorize changing the application or deployment.
 spec:
   url: http://browser-mcp.demo.svc.cluster.local:8931/mcp
 ---

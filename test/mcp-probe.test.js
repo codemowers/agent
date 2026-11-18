@@ -29,3 +29,9 @@ test('probe context keeps bounded title, instructions and tool names', () => {
   assert.equal([...mcpProbeContext({instructions: 'x'.repeat(900)}, {}).instructions].length, 500);
   assert.deepEqual(mcpProbeContext({}, {}), {});
 });
+
+
+test('MCP title falls back to the implementation name, not a repeated registration name', () => {
+  assert.equal(mcpProbeContext({serverInfo: {name: 'driftmower-registry'}}, {}).serverTitle, 'Driftmower Registry');
+  assert.equal(mcpProbeContext({serverInfo: {name: 'driftmower-crawler', title: 'Security advisories'}}, {}).serverTitle, 'Security advisories');
+});

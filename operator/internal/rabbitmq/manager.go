@@ -28,7 +28,9 @@ type PromptMessage struct {
 	DisabledMCPs []string `json:"disabledMcps,omitempty"`
 	// Objective is the Task's current objective on every runtime
 	// configuration message, so edits reach the workspace spec.
-	Objective string `json:"objective,omitempty"`
+	Objective   string `json:"objective,omitempty"`
+	TurnID      string `json:"turnId,omitempty"`
+	CallbackURL string `json:"callbackUrl,omitempty"`
 }
 
 // Manager holds a lazily-established, auto-reconnecting AMQP connection.
@@ -73,7 +75,6 @@ func (m *Manager) channel() (*amqp.Channel, error) {
 }
 
 // DeclareQueue ensures a durable queue named after the task exists.
-// Queue name convention: "{namespace}/{taskName}".
 func (m *Manager) DeclareQueue(name string) error {
 	ch, err := m.channel()
 	if err != nil {

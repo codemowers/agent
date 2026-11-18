@@ -84,9 +84,12 @@ spec:
         app: agent-feeds
     spec:
       serviceAccountName: agent-feeds
+      {{- include "agent.imagePullSecrets" . | nindent 6 }}
       hostUsers: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -130,12 +133,22 @@ spec:
                   expirationSeconds: 3600
                   path: token
 ---
+{{- if .Capabilities.APIVersions.Has "codemowers.ai/v1alpha1/ClusterMCPServer" }}
 apiVersion: codemowers.ai/v1alpha1
 kind: ClusterMCPServer
 metadata:
   name: feeds
+  annotations:
+    {{- if .Values.publicMCP.feeds }}
+    codemowers.ai/public-url: {{ printf "%s/mcp/feeds" (trimSuffix "/api" .Values.operator.apiResource) | quote }}
+    codemowers.ai/client-config-url: {{ printf "%s/mcp/client-config" (trimSuffix "/api" .Values.operator.apiResource) | quote }}
+    {{- end }}
+    kubernetes.io/description: >-
+      Recent items of the Feeds in the worker's own namespace, such as
+      the release notes and advisories a FeedBinding watches for its Tasks.
 spec:
   url: {{ printf "http://agent-feeds.%s.svc.cluster.local:8080/mcp" .Release.Namespace | quote }}
+{{- end }}
 ---
 apiVersion: v1
 kind: Service

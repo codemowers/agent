@@ -83,7 +83,6 @@ export function createMailListServer({host, port, tls, username, password, Clien
           res.writeHead(400).end(); return;
         }
         result = await withClient(async client => {
-          // EXAMINE keeps the message unread.
           const opened = await client.mailboxOpen(folder, {readOnly: true});
           const message = await client.fetchOne(String(arg.uid), {uid: true, envelope: true, internalDate: true, bodyStructure: true}, {uid: true});
           if (!message) return {folder, uid: arg.uid, found: false};

@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/codemowers/agent/operator/internal/mcpcatalog"
 	"github.com/codemowers/agent/operator/internal/rabbitmq"
-	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -115,10 +115,11 @@ func (r *AgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // TaskReconciler reconciles Task CRs: manages worker Pod and workspace PVC lifecycle.
 type TaskReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
-	AMQP        AMQPManager // nil when RabbitMQ is not configured
-	AMQPURL     string      // injected into worker pods as AMQP_URL
-	WorkerImage string      // approved runner image injected by deployment/Skaffold
+	Scheme           *runtime.Scheme
+	AMQP             AMQPManager // nil when RabbitMQ is not configured
+	AMQPURL          string      // injected into worker pods as AMQP_URL
+	WorkerImage      string      // approved runner image injected by deployment/Skaffold
+	ImagePullSecrets []corev1.LocalObjectReference
 	// KubectlTag is the API server version, read at startup, that untagged
 	// kubectl image volumes are pinned to.
 	KubectlTag string
@@ -139,7 +140,6 @@ func (r *TaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, r.finalizeTaskQueue(ctx, &task)
 	}
 
-	// Resolve owning Agent.
 	agent, err := r.ownerAgent(ctx, &task)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -183,7 +183,6 @@ func (r *TaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, err
 	}
 
-	// Ensure one PVC per VolumeClaimTemplate entry.
 	if len(agent.Spec.VolumeClaimTemplates) > 0 {
 		if err := r.ensureWorkspacePVCs(ctx, &task, agent); err != nil {
 			return ctrl.Result{}, err
@@ -476,7 +475,6 @@ func (r *TaskReconciler) replaceUnstartedWorkerImage(ctx context.Context, task *
 }
 
 func (r *TaskReconciler) reconcileWorkerPod(ctx context.Context, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) (ctrl.Result, error) {
-	// Check if a worker pod already exists for this task.
 	if task.Status.WorkerPodName != "" {
 		var pod corev1.Pod
 		err := r.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: task.Status.WorkerPodName}, &pod)
@@ -891,7 +889,7 @@ const (
 	workerRuntimeGenerationAnnotation = "codemowers.ai/worker-runtime-generation"
 	// Bump when the operator/runner contract requires replacement of every
 	// active worker Pod. The Task informer enqueues existing Tasks at startup.
-	WorkerPodVersion = "30"
+	WorkerPodVersion = "40"
 )
 
 func workerResources(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) *corev1.ResourceRequirements {
@@ -899,6 +897,30 @@ func workerResources(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) *co
 		return task.Spec.Resources.DeepCopy()
 	}
 	return agentsv1alpha1.AgentWorkerResources(agent)
+}
+
+func (r *TaskReconciler) workerConfigHash(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) string {
+	base := workerConfigHash(task, agent)
+	if len(r.ImagePullSecrets) == 0 {
+		return base
+	}
+	data, _ := json.Marshal(struct {
+		Base        string
+		PullSecrets []corev1.LocalObjectReference
+	}{base, r.ImagePullSecrets})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// Preserve any pull credentials explicitly selected by the namespace admin.
+func withImagePullSecrets(existing, extra []corev1.LocalObjectReference) []corev1.LocalObjectReference {
+	result := append([]corev1.LocalObjectReference(nil), existing...)
+	for _, secret := range extra {
+		if !slices.Contains(result, secret) {
+			result = append(result, secret)
+		}
+	}
+	return result
 }
 
 func workerConfigHash(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) string {
@@ -943,7 +965,7 @@ func workerAttachmentHash(mailboxes []string, servers []mcpServer) string {
 // workerStale reports whether a worker Pod no longer matches its Task and
 // Agent. Attachments are resolved only for a running worker between turns.
 func (r *TaskReconciler) workerStale(ctx context.Context, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent, pod *corev1.Pod) bool {
-	if pod.Annotations[workerConfigHashAnnotation] != workerConfigHash(task, agent) {
+	if pod.Annotations[workerConfigHashAnnotation] != r.workerConfigHash(task, agent) {
 		return true
 	}
 	if pod.Status.Phase != corev1.PodRunning || task.Status.Activity == "working" {
@@ -1041,96 +1063,13 @@ func workerExitDescription(pod *corev1.Pod) string {
 // lookup succeeded. RBAC is the only attachment knob; an RBAC change replaces
 // a running worker between turns.
 func (r *TaskReconciler) authorizedMailboxes(ctx context.Context, agent *agentsv1alpha1.Agent, namespace, sa string) ([]string, bool) {
-	var mailboxes agentsv1alpha1.MailboxList
-	if err := r.List(ctx, &mailboxes, client.InNamespace(namespace)); err != nil {
-		log.FromContext(ctx).Error(err, "list Mailboxes for worker attachment")
-		return nil, false
-	}
-	var names []string
-	complete := true
-	for _, mailbox := range mailboxes.Items {
-		if mailbox.Spec.AgentRef != "" && mailbox.Spec.AgentRef != agent.Name {
-			continue
-		}
-		for _, verb := range []string{"send", "read"} {
-			review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
-				User:   "system:serviceaccount:" + namespace + ":" + sa,
-				Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + namespace, "system:authenticated"},
-				ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: namespace, Verb: verb,
-					Group: agentsv1alpha1.GroupVersion.Group, Resource: "mailboxes", Name: mailbox.Name},
-			}}
-			if err := r.Create(ctx, review); err != nil {
-				log.FromContext(ctx).Error(err, "review Mailbox access", "mailbox", mailbox.Name)
-				complete = false
-				break
-			}
-			if review.Status.Allowed {
-				names = append(names, mailbox.Name)
-				break
-			}
-		}
-	}
-	slices.Sort(names)
-	return names, complete
+	return mcpcatalog.AuthorizedMailboxes(ctx, r.Client, agent, namespace, sa)
 }
 
-// mcpServer is an advertised MCP server attached to a worker; a non-empty
-// Audience sends it a projected token, Credential the worker's own token
-// from its Agent's credential Secret.
-type mcpServer struct {
-	Name, URL, Audience string
-	Credential          bool
-}
+type mcpServer = mcpcatalog.Server
 
-// authorizedMCPServers lists the ClusterMCPServers and the namespace's
-// MCPServers on which the worker ServiceAccount holds the custom verb "use",
-// and whether every lookup succeeded. A namespaced server overrides a cluster
-// one of the same name. Like Mailbox attachment, an RBAC change replaces a
-// running worker between turns.
 func (r *TaskReconciler) authorizedMCPServers(ctx context.Context, namespace, sa string) ([]mcpServer, bool) {
-	logger := log.FromContext(ctx)
-	byName := map[string]mcpServer{}
-	complete := true
-	allowed := func(scope, resource, name string) bool {
-		review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
-			User:   "system:serviceaccount:" + namespace + ":" + sa,
-			Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + namespace, "system:authenticated"},
-			ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: scope, Verb: "use",
-				Group: agentsv1alpha1.GroupVersion.Group, Resource: resource, Name: name},
-		}}
-		if err := r.Create(ctx, review); err != nil {
-			logger.Error(err, "review MCP server access", "server", name)
-			complete = false
-			return false
-		}
-		return review.Status.Allowed
-	}
-	var cluster agentsv1alpha1.ClusterMCPServerList
-	if err := r.List(ctx, &cluster); err != nil {
-		logger.Error(err, "list ClusterMCPServers for worker attachment")
-		complete = false
-	}
-	for _, server := range cluster.Items {
-		if allowed("", "clustermcpservers", server.Name) {
-			byName[server.Name] = mcpServer{server.Name, server.Spec.URL, server.Spec.TokenAudience(), server.Spec.Credential}
-		}
-	}
-	var local agentsv1alpha1.MCPServerList
-	if err := r.List(ctx, &local, client.InNamespace(namespace)); err != nil {
-		logger.Error(err, "list MCPServers for worker attachment")
-		complete = false
-	}
-	for _, server := range local.Items {
-		if allowed(namespace, "mcpservers", server.Name) {
-			byName[server.Name] = mcpServer{server.Name, server.Spec.URL, server.Spec.TokenAudience(), server.Spec.Credential}
-		}
-	}
-	servers := make([]mcpServer, 0, len(byName))
-	for _, server := range byName {
-		servers = append(servers, server)
-	}
-	slices.SortFunc(servers, func(a, b mcpServer) int { return strings.Compare(a.Name, b.Name) })
-	return servers, complete
+	return mcpcatalog.AuthorizedServers(ctx, r.Client, namespace, sa)
 }
 
 // KubectlTag returns the release part of an API server version, such as
@@ -1156,6 +1095,7 @@ func (r *TaskReconciler) pinKubectlImages(pod *corev1.Pod) {
 
 func (r *TaskReconciler) buildWorkerPod(name string, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent, sa string, mailboxes []string, servers ...mcpServer) *corev1.Pod {
 	ps := agent.Spec.Template.Spec.DeepCopy()
+	ps.ImagePullSecrets = withImagePullSecrets(ps.ImagePullSecrets, r.ImagePullSecrets)
 
 	// Safety overrides regardless of user-supplied values.
 	ps.RestartPolicy = corev1.RestartPolicyNever
@@ -1171,7 +1111,6 @@ func (r *TaskReconciler) buildWorkerPod(name string, task *agentsv1alpha1.Task, 
 		}
 	}
 
-	// Workspace PVC volumes from VolumeClaimTemplates; containers mount by name.
 	for _, tmpl := range agent.Spec.VolumeClaimTemplates {
 		name := tmpl.Metadata.Name
 		pvcName, ok := task.Status.WorkspacePVCs[name]
@@ -1224,7 +1163,7 @@ func (r *TaskReconciler) buildWorkerPod(name string, task *agentsv1alpha1.Task, 
 	}
 	endpoints := make([]agentsv1alpha1.MCPEndpoint, len(servers))
 	for i, server := range servers {
-		endpoints[i] = agentsv1alpha1.MCPEndpoint{Name: server.Name, URL: server.URL}
+		endpoints[i] = agentsv1alpha1.MCPEndpoint{Name: server.Name, URL: server.URL, Description: server.Description}
 		switch {
 		case server.Credential:
 			// envFrom delivers the key; a worker without it leaves the server
@@ -1307,7 +1246,7 @@ func (r *TaskReconciler) buildWorkerPod(name string, task *agentsv1alpha1.Task, 
 	for key, value := range agent.Spec.Template.ObjectMeta.Annotations {
 		annotations[key] = value
 	}
-	annotations[workerConfigHashAnnotation] = workerConfigHash(task, agent)
+	annotations[workerConfigHashAnnotation] = r.workerConfigHash(task, agent)
 	annotations[workerAttachmentHashAnnotation] = workerAttachmentHash(mailboxes, servers)
 	annotations[workerVersionAnnotation] = WorkerPodVersion
 	annotations[workerRuntimeGenerationAnnotation] = strconv.FormatInt(task.Generation, 10)

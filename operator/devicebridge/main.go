@@ -15,6 +15,7 @@ import (
 	"time"
 
 	devicesv1 "github.com/codemowers/agent/operator/api/v1alpha1"
+	"github.com/codemowers/agent/operator/internal/mcpserver"
 	"github.com/gorilla/websocket"
 	authnv1 "k8s.io/api/authentication/v1"
 	authzv1 "k8s.io/api/authorization/v1"
@@ -28,10 +29,8 @@ import (
 
 var deviceKeyPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-// bridge serves Devices of every namespace. Connections are keyed by
-// namespace/name; workers see only Devices of their own namespace.
+// bridge serves Devices of every namespace, keyed by namespace/name.
 type bridge struct {
-	// audience is this Service's own, agent-devices.<namespace>.
 	audience  string
 	objects   client.Client
 	kube      kubernetes.Interface
@@ -312,24 +311,15 @@ func (b *bridge) reconcile() {
 }
 
 func (b *bridge) authenticate(r *http.Request) (caller, error) {
-	header := r.Header.Get("Authorization")
-	if !strings.HasPrefix(header, "Bearer ") {
-		return caller{}, errors.New("missing bearer token")
+	user, err := mcpserver.Authenticate(r.Context(), b.kube.AuthenticationV1(), r.Header.Get("Authorization"), b.audience)
+	if err != nil {
+		return caller{}, err
 	}
-	token := strings.TrimPrefix(header, "Bearer ")
-	if token == "" {
-		return caller{}, errors.New("missing bearer token")
-	}
-	review, err := b.kube.AuthenticationV1().TokenReviews().Create(r.Context(), &authnv1.TokenReview{Spec: authnv1.TokenReviewSpec{Token: token, Audiences: []string{b.audience}}}, metav1.CreateOptions{})
-	if err != nil || !review.Status.Authenticated || review.Status.Error != "" {
-		return caller{}, errors.New("token rejected")
-	}
-	user := review.Status.User
-	parts := strings.Split(user.Username, ":")
-	if len(parts) != 4 || parts[0] != "system" || parts[1] != "serviceaccount" || parts[2] == "" || parts[3] == "" {
+	namespace, _, ok := mcpserver.ServiceAccount(user)
+	if !ok {
 		return caller{}, errors.New("not a service account")
 	}
-	return caller{user: &user, namespace: parts[2]}, nil
+	return caller{user: user, namespace: namespace}, nil
 }
 
 // Device verbs are capabilities rather than standard read verbs, so a broad
@@ -351,20 +341,9 @@ func (b *bridge) allowedVerbs(ctx context.Context, c caller, namespace, name str
 }
 
 func (b *bridge) authorized(ctx context.Context, c caller, namespace, name, verb string) bool {
-	user := c.user
-	review, err := b.kube.AuthorizationV1().SubjectAccessReviews().Create(ctx, &authzv1.SubjectAccessReview{Spec: authzv1.SubjectAccessReviewSpec{
-		User: user.Username, UID: user.UID, Groups: user.Groups, Extra: convertExtra(user.Extra),
-		ResourceAttributes: &authzv1.ResourceAttributes{Namespace: namespace, Verb: verb, Group: "codemowers.ai", Resource: "devices", Name: name},
-	}}, metav1.CreateOptions{})
-	return err == nil && review.Status.Allowed && !review.Status.Denied && review.Status.EvaluationError == ""
-}
-
-func convertExtra(extra map[string]authnv1.ExtraValue) map[string]authzv1.ExtraValue {
-	out := make(map[string]authzv1.ExtraValue, len(extra))
-	for key, value := range extra {
-		out[key] = authzv1.ExtraValue(value)
-	}
-	return out
+	allowed, err := mcpserver.Allowed(ctx, b.kube.AuthorizationV1(), c.user, authzv1.ResourceAttributes{
+		Namespace: namespace, Verb: verb, Group: "codemowers.ai", Resource: "devices", Name: name})
+	return err == nil && allowed
 }
 
 func (b *bridge) command(ctx context.Context, namespace, name, command string, args any) (commandResult, error) {

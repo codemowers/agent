@@ -23,6 +23,31 @@ func TestConversationDeduplicatesAndBoundsHistory(t *testing.T) {
 	}
 }
 
+func TestInterruptedTranscriptCheckpointSurvivesAndFinalResultReplacesIt(t *testing.T) {
+	var status TaskStatus
+	start := metav1.Now()
+	status.TurnStartedAt = &start
+	status.CheckpointTurn(&TaskTurnProgress{ID: "turn", Content: "Reading files", Thinking: "Comparing evidence",
+		Tools: []TaskToolCall{{Server: "driftmower", Tool: "query_logs", Status: "running"}}, UpdatedAt: start})
+	status.Activity = "stopped"
+	if len(status.Conversation) != 1 || !status.Conversation[0].Partial || status.TurnProgress.Thinking == "" {
+		t.Fatal("interrupted transcript disappeared")
+	}
+	status.CheckpointTurn(&TaskTurnProgress{ID: "turn", Content: "Found the cause", UpdatedAt: start})
+	if len(status.Conversation) != 1 || status.Conversation[0].Content != "Found the cause" {
+		t.Fatal("checkpoint duplicated the turn")
+	}
+	if !status.AppendMessage(TaskMessage{ID: "turn", Content: "Finished", Role: "agent", CreatedAt: start}) {
+		t.Fatal("final result rejected")
+	}
+	if len(status.Conversation) != 1 || status.Conversation[0].Partial || status.Conversation[0].Content != "Finished" {
+		t.Fatal("final result did not replace partial text")
+	}
+	if status.AppendMessage(TaskMessage{ID: "turn", Content: "duplicate"}) {
+		t.Fatal("completed turn replayed")
+	}
+}
+
 func TestLastMessageTimeSurvivesSystemHistory(t *testing.T) {
 	actual := metav1.NewTime(time.Date(2026, 10, 19, 8, 0, 0, 0, time.UTC))
 	later := metav1.NewTime(actual.Add(time.Minute))

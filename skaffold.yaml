@@ -36,6 +36,9 @@ build:
         target: mailbox
 manifests:
   helm:
+    flags:
+      global:
+        - --api-versions=codemowers.ai/v1alpha1/ClusterMCPServer
     releases:
       - name: agent-operator
         chartPath: chart
@@ -43,10 +46,14 @@ manifests:
           operator.host: dashboard
           webhook.host: webhook
           rabbitmq.name: agent-events
+          publicMCP.browser.namespace: agents
+          publicMCP.browser.name: browser
+          publicMCP.feeds: true
           feeds.enabled: true
           deviceBridge.enabled: true
           imageRepository: ""
         setValueTemplates:
+          imagePullSecrets: '{{ printf "{%s}" (default "" .IMAGE_PULL_SECRETS) }}'
           operator.apiResource: "{{.AGENT_OPERATOR_API_RESOURCE}}"
           webhook.publicOrigin: "{{.AGENT_WEBHOOK_PUBLIC_ORIGIN}}"
           webhook.trustedProxies: "{{.AGENT_WEBHOOK_TRUSTED_PROXIES}}"
@@ -63,3 +70,36 @@ deploy:
       # Keep labeled chart resources when Skaffold cleans up.
       delete:
         - --selector=skaffold.dev/keep!=true
+profiles:
+  # Builds with the local Docker daemon and pushes to SKAFFOLD_DEFAULT_REPO
+  # with the workstation's registry login: skaffold run -p local
+  - name: local
+    build:
+      platforms:
+        - linux/amd64
+      local:
+        push: true
+        useBuildkit: true
+      tagPolicy:
+        inputDigest: {}
+      artifacts:
+        - image: agent-worker
+          context: .
+          docker:
+            target: runner
+        - image: agent-webhook
+          context: webhook
+        - image: agent-operator
+          context: operator
+        - image: agent-devices
+          context: operator
+          docker:
+            dockerfile: devicebridge/Dockerfile
+        - image: agent-feeds
+          context: operator
+          docker:
+            dockerfile: feeds/Dockerfile
+        - image: agent-mailbox
+          context: .
+          docker:
+            target: mailbox

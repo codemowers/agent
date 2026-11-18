@@ -71,3 +71,26 @@ func TestMailboxPodKeepsCredentialsInSeparateContainers(t *testing.T) {
 		}
 	}
 }
+
+func TestMailboxRegistryPullSecretsChangePodConfig(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = agentsv1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+	mailbox := &agentsv1alpha1.Mailbox{ObjectMeta: metav1.ObjectMeta{Name: "mail", Namespace: "agents"}, Spec: agentsv1alpha1.MailboxSpec{SMTP: &agentsv1alpha1.MailSMTP{Host: "smtp.example.test", CredentialsSecretRef: agentsv1alpha1.MailSecretRef{Name: "outbound", UsernameKey: "user", PasswordKey: "pass"}}}}
+	r := &MailboxReconciler{Scheme: scheme, Image: "image", ImagePullSecrets: []corev1.LocalObjectReference{{Name: "source-pull"}}}
+	pod, err := r.mailboxPod(mailbox, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pod.Spec.ImagePullSecrets) != 1 || pod.Spec.ImagePullSecrets[0].Name != "source-pull" {
+		t.Fatalf("missing registry credential: %+v", pod.Spec.ImagePullSecrets)
+	}
+	r.ImagePullSecrets = nil
+	local, err := r.mailboxPod(mailbox, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local.Annotations["codemowers.ai/mailbox-config-hash"] == pod.Annotations["codemowers.ai/mailbox-config-hash"] {
+		t.Fatal("registry credential removal did not change mailbox configuration")
+	}
+}

@@ -30,6 +30,7 @@ rules:
       - mailboxes
       - clustermcpservers
       - mcpservers
+      - feeds
     verbs:
       - get
       - list
@@ -204,7 +205,11 @@ spec:
         app: {{ .Release.Name }}
     spec:
       serviceAccountName: {{ .Release.Name }}
+      {{- include "agent.imagePullSecrets" . | nindent 6 }}
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -214,6 +219,8 @@ spec:
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           ports:
             - name: api
               containerPort: 8080
@@ -234,10 +241,31 @@ spec:
               path: /healthz
               port: healthz
           env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- with compact .Values.imagePullSecrets }}
+            - name: AGENT_IMAGE_PULL_SECRETS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: AGENT_PUBLIC_BROWSER_NAMESPACE
+              value: {{ .Values.publicMCP.browser.namespace | quote }}
+            - name: AGENT_PUBLIC_BROWSER_NAME
+              value: {{ .Values.publicMCP.browser.name | quote }}
+            - name: AGENT_PUBLIC_FEEDS_ENABLED
+              value: {{ and .Values.feeds.enabled .Values.publicMCP.feeds | quote }}
+            {{- if or .Values.publicMCP.browser.name .Values.publicMCP.feeds }}
+            - name: OIDC_MCP_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: oidc-client-{{ .Release.Name }}-mcp-owner-secrets
+                  key: OIDC_CLIENT_ID
+            {{- end }}
             - name: AGENT_DEVICES_ENABLED
               value: {{ .Values.deviceBridge.enabled | quote }}
             - name: AGENT_WEBHOOK_ENABLED
@@ -369,6 +397,17 @@ spec:
                 port:
                   name: api
           {{- end }}
+          {{- if or .Values.publicMCP.browser.name .Values.publicMCP.feeds }}
+          {{- range $path := list "/mcp" "/.well-known/oauth-protected-resource/mcp" }}
+          - path: {{ $path }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $.Release.Name }}
+                port:
+                  name: api
+          {{- end }}
+          {{- end }}
           - path: /api
             pathType: Prefix
             backend:
@@ -396,4 +435,33 @@ metadata:
 data:
   image: {{ include "agent.image" (list $ $name) }}
 ---
+{{- end }}
+
+{{- if or .Values.publicMCP.browser.name .Values.publicMCP.feeds }}
+---
+apiVersion: codemowers.cloud/v1
+kind: OIDCClient
+metadata:
+  name: {{ .Release.Name }}-mcp
+spec:
+  displayName: Agent MCP for local coding clients
+  applicationType: native
+  tokenEndpointAuthMethod: none
+  pkce: true
+  uri: {{ printf "https://%s/mcp" .Values.operator.host | quote }}
+  redirectUris:
+    {{- range $host := list "localhost" "127.0.0.1" "[::1]" }}
+    - {{ printf "http://%s:33418/callback" $host | quote }}
+    - {{ printf "http://%s:19876/mcp/oauth/callback" $host | quote }}
+    {{- end }}
+  allowedResources:
+    {{- if .Values.publicMCP.browser.name }}
+    - {{ printf "%s/mcp/browser" (trimSuffix "/api" .Values.operator.apiResource) | quote }}
+    {{- end }}
+    {{- if and .Values.feeds.enabled .Values.publicMCP.feeds }}
+    - {{ printf "%s/mcp/feeds" (trimSuffix "/api" .Values.operator.apiResource) | quote }}
+    {{- end }}
+  grantTypes: [authorization_code, refresh_token]
+  responseTypes: [code]
+  availableScopes: [openid, profile, groups, offline_access]
 {{- end }}

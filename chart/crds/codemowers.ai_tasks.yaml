@@ -280,9 +280,8 @@ spec:
                 x-kubernetes-list-type: set
               suspend:
                 default: false
-                description: |-
-                  Suspend stops the current worker and prevents a new one from starting.
-                  Analogous to CronJob suspend.
+                description: Suspend stops the current worker and prevents a new one
+                  from starting.
                 type: boolean
               title:
                 description: |-
@@ -422,6 +421,14 @@ spec:
                           format: int64
                           minimum: 0
                           type: integer
+                        contextTokens:
+                          description: |-
+                            ContextTokens is the latest model request's input including cached tokens,
+                            rather than cumulative input usage across the turn.
+                          format: int64
+                          maximum: 1000000000000
+                          minimum: 0
+                          type: integer
                         durationMs:
                           format: int64
                           minimum: 0
@@ -434,10 +441,21 @@ spec:
                           format: int64
                           minimum: 0
                           type: integer
+                        promptBytes:
+                          description: PromptBytes is the initial CLI prompt size,
+                            not a token estimate.
+                          format: int64
+                          maximum: 1000000000000
+                          minimum: 0
+                          type: integer
                       type: object
                     model:
                       maxLength: 200
                       type: string
+                    partial:
+                      description: Partial identifies a checkpoint replaced by the
+                        final result of the same turn.
+                      type: boolean
                     role:
                       enum:
                       - user
@@ -597,7 +615,8 @@ spec:
                           maxLength: 64
                           type: string
                         serverTitle:
-                          description: ServerTitle is the server's own serverInfo.title.
+                          description: ServerTitle is serverInfo.title, or the formatted
+                            implementation name.
                           maxLength: 64
                           type: string
                         state:
@@ -692,6 +711,79 @@ spec:
                   not Pod uptime.
                 maxLength: 160
                 type: string
+              turnProgress:
+                description: TurnProgress checkpoints the latest visible transcript,
+                  including an interrupted turn.
+                properties:
+                  backend:
+                    enum:
+                    - claude
+                    - codex
+                    - opencode
+                    type: string
+                  content:
+                    maxLength: 8000
+                    type: string
+                  contextTokens:
+                    format: int64
+                    maximum: 1000000000000
+                    minimum: 0
+                    type: integer
+                  id:
+                    maxLength: 160
+                    type: string
+                  model:
+                    maxLength: 200
+                    type: string
+                  promptBytes:
+                    format: int64
+                    maximum: 1000000000000
+                    minimum: 0
+                    type: integer
+                  thinking:
+                    maxLength: 8000
+                    type: string
+                  tools:
+                    items:
+                      properties:
+                        args:
+                          maxLength: 600
+                          type: string
+                        server:
+                          maxLength: 64
+                          type: string
+                        status:
+                          enum:
+                          - running
+                          - done
+                          - failed
+                          type: string
+                        tool:
+                          maxLength: 128
+                          type: string
+                      required:
+                      - server
+                      - status
+                      - tool
+                      type: object
+                    maxItems: 30
+                    type: array
+                  updatedAt:
+                    format: date-time
+                    type: string
+                required:
+                - content
+                - id
+                - updatedAt
+                type: object
+              turnPromptBytes:
+                description: |-
+                  TurnPromptBytes is the current turn's initial CLI prompt size, available
+                  before the backend reports token usage.
+                format: int64
+                maximum: 1000000000000
+                minimum: 0
+                type: integer
               turnStartedAt:
                 format: date-time
                 type: string

@@ -43,16 +43,13 @@ type turnText struct {
 	// Tools are the turn's MCP calls with bounded, masked arguments.
 	Tools []turnTool `json:"tools,omitempty"`
 	// Backend and Model name what is answering, as the CLI reports it.
-	Backend string `json:"backend,omitempty"`
-	Model   string `json:"model,omitempty"`
+	Backend       string `json:"backend,omitempty"`
+	Model         string `json:"model,omitempty"`
+	PromptBytes   *int64 `json:"promptBytes,omitempty"`
+	ContextTokens *int64 `json:"contextTokens,omitempty"`
 }
 
-type turnTool struct {
-	Server string `json:"server"`
-	Tool   string `json:"tool"`
-	Args   string `json:"args,omitempty"`
-	Status string `json:"status"`
-}
+type turnTool = agentsv1alpha1.TaskToolCall
 
 // validBackend accepts a worker-reported CLI backend; empty means unknown.
 func validBackend(backend string) bool {
@@ -187,6 +184,8 @@ func taskDisplay(task *agentsv1alpha1.Task) taskItem {
 		WorkerPodUID: task.Status.WorkerPodUID, Suspended: task.Spec.Suspend,
 		Completed:    task.Status.Completed(),
 		DisabledMCPs: task.Spec.DisabledMCPs}
+	item.TurnPromptBytes = task.Status.TurnPromptBytes
+	item.TurnID = task.Status.TurnID
 	if task.Status.MCPProbe != nil {
 		item.MCPProbeAt = task.Status.MCPProbe.UpdatedAt.Time.Format(time.RFC3339Nano)
 	}

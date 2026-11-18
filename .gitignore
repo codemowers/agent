@@ -21,3 +21,6 @@ artifacts.json
 *~
 specs/
 /webhook/webhook
+
+# Python helper bytecode
+__pycache__/

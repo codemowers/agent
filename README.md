@@ -169,3 +169,50 @@ and [MAINTAINERS.md](MAINTAINERS.md). Report vulnerabilities as described in
 ## License
 
 [Apache License 2.0](LICENSE).
+
+## Use cluster MCP servers from a laptop
+
+Browser and Feeds can share the dashboard's TLS ingress. Enable
+`publicMCP.browser.namespace` and `publicMCP.browser.name` to select the private
+Browser MCPServer registration, and `publicMCP.feeds=true` with `feeds.enabled=true`.
+The endpoints are `/mcp/browser` and `/mcp/feeds`. The chart registers a public
+native OAuth client with PKCE and loopback callbacks; credentials stay in each
+coding CLI's own login store. The browser backend must admit operator Pods through
+its NetworkPolicy, as shown in `examples/browser/browser-mcp.yaml`.
+
+Humans need the same custom `use` grant on the selected MCPServer or
+ClusterMCPServer as workers. Public Feeds tools additionally require an explicit
+`namespace` and the caller's `list` permission on Feeds there. Browser sessions
+belong to the signed-in user and expire after an hour without activity. Their
+bindings live in the operator replica; reconnect after an operator replacement.
+The private browser Service is never exposed directly through ingress.
+
+Registrations advertise `codemowers.ai/public-url` and, for a pre-registered OAuth
+client, `codemowers.ai/client-config-url`. The latter returns only public login
+configuration, including `clientId` (or `nativeClientId` when a service also has a
+browser client). `codemowers.ai/oauth-client-id` explicitly selects an existing
+native registration when the service advertises its browser client. Internal URLs remain in `spec.url` for workers.
+Discovery checks the current kubeconfig identity's `use` permission on every
+registration it can list. Supply each relevant namespace explicitly:
+
+```bash
+python3 scripts/configure-cluster-mcp.py \
+  --context ee-lte-1.codemowers.io/agents -n agents -n demo
+
+# Apply to installed OpenCode, Claude Code and Codex clients:
+python3 scripts/configure-cluster-mcp.py \
+  --context ee-lte-1.codemowers.io/agents -n agents -n demo --apply
+```
+
+Use `--client opencode`, `--client claude` or `--client codex` to select one.
+Without `--apply` the script only previews discovery. It preserves unrelated
+settings, backs up OpenCode's config before rewriting JSON/JSONC as JSON, and
+supports both OpenCode v1 and v2 layouts. Claude and Codex use their native
+configuration commands. Complete the printed login commands, or authenticate
+through Claude Code's `/mcp` menu. Registration access does not establish tool
+permissions: each server still authorizes its own calls. Credentialed servers
+requiring personal API keys are reported and skipped; no Agent Secrets are copied.
+
+Configuration details follow the official [OpenCode MCP documentation](https://opencode.ai/docs/mcp-servers/)
+and [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp), and the
+installed Codex `mcp add`/`mcp login` commands.

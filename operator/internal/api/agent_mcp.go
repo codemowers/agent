@@ -15,7 +15,7 @@ import (
 	"unicode/utf8"
 
 	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
-	authenticationv1 "k8s.io/api/authentication/v1"
+	"github.com/codemowers/agent/operator/internal/mcpserver"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -45,13 +45,6 @@ func validMCPProbeDetail(detail string) bool {
 	return detail == "" || detail == "Invalid MCP response" || detail == "MCP request rejected" || detail == "Timed out" || detail == "Connection failed" || mcpHTTPDetail.MatchString(detail)
 }
 
-type mcpRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params"`
-}
-
 type workerScope struct {
 	Task  agentsv1alpha1.Task
 	Agent agentsv1alpha1.Agent
@@ -66,25 +59,19 @@ func (h *Handler) mcpReader() client.Reader {
 }
 
 func (h *Handler) authenticateWorker(ctx context.Context, authorization string) (*workerScope, error) {
-	if h.TokenReviews == nil || !strings.HasPrefix(authorization, "Bearer ") {
-		return nil, errors.New("worker token required")
-	}
-	review, err := h.TokenReviews.TokenReviews().Create(ctx, &authenticationv1.TokenReview{
-		Spec: authenticationv1.TokenReviewSpec{Token: strings.TrimPrefix(authorization, "Bearer "), Audiences: []string{agentsv1alpha1.ServiceAudience(agentsv1alpha1.OperatorMCPURL(h.HarnessNamespace))}},
-	}, metav1.CreateOptions{})
-	if err != nil || !review.Status.Authenticated || review.Status.Error != "" {
+	user, err := mcpserver.Authenticate(ctx, h.TokenReviews, authorization, agentsv1alpha1.ServiceAudience(agentsv1alpha1.OperatorMCPURL(h.HarnessNamespace)))
+	if err != nil {
 		return nil, errors.New("worker token rejected")
 	}
-	var podName, podUID, namespace, serviceAccount string
-	parts := strings.Split(review.Status.User.Username, ":")
-	if len(parts) != 4 || parts[0] != "system" || parts[1] != "serviceaccount" {
+	var podName, podUID string
+	namespace, serviceAccount, ok := mcpserver.ServiceAccount(user)
+	if !ok {
 		return nil, errors.New("service account identity required")
 	}
-	namespace, serviceAccount = parts[2], parts[3]
-	if extra := review.Status.User.Extra["authentication.kubernetes.io/pod-name"]; len(extra) == 1 {
+	if extra := user.Extra["authentication.kubernetes.io/pod-name"]; len(extra) == 1 {
 		podName = extra[0]
 	}
-	if extra := review.Status.User.Extra["authentication.kubernetes.io/pod-uid"]; len(extra) == 1 {
+	if extra := user.Extra["authentication.kubernetes.io/pod-uid"]; len(extra) == 1 {
 		podUID = extra[0]
 	}
 	if podName == "" || podUID == "" {
@@ -128,21 +115,14 @@ func (h *Handler) authenticateWorker(ctx context.Context, authorization string) 
 	return &workerScope{Task: task, Agent: agent, Pod: pod}, nil
 }
 
-func mcpTool(name, description string, properties map[string]any, required ...string) map[string]any {
-	schema := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
-	if len(required) > 0 {
-		schema["required"] = required
-	}
-	return map[string]any{"name": name, "description": description,
-		"inputSchema": schema}
-}
+var mcpTool = mcpserver.Tool
 
 func validTurnMetrics(metrics *agentsv1alpha1.TurnMetrics) bool {
 	if metrics == nil {
 		return true
 	}
 	for _, value := range []*int64{metrics.DurationMs, metrics.APIDurationMs, metrics.InputTokens,
-		metrics.OutputTokens, metrics.CacheReadTokens, metrics.CacheWriteTokens} {
+		metrics.OutputTokens, metrics.CacheReadTokens, metrics.CacheWriteTokens, metrics.PromptBytes, metrics.ContextTokens} {
 		if value != nil && (*value < 0 || *value > 1_000_000_000_000) {
 			return false
 		}
@@ -163,8 +143,9 @@ func knownAgentTool(name string) bool {
 func agentTools() []map[string]any {
 	return []map[string]any{
 		mcpTool("report_turn_start", "Mark the current turn and acknowledge its queued input messages.", map[string]any{
-			"id":         map[string]any{"type": "string", "maxLength": 160},
-			"messageIds": map[string]any{"type": "array", "maxItems": 1000, "items": map[string]any{"type": "string", "maxLength": 160}},
+			"id":          map[string]any{"type": "string", "maxLength": 160},
+			"promptBytes": map[string]any{"type": "integer", "minimum": 0, "maximum": 1_000_000_000_000},
+			"messageIds":  map[string]any{"type": "array", "maxItems": 1000, "items": map[string]any{"type": "string", "maxLength": 160}},
 		}),
 		mcpTool("report_mcp_probe", "Report a requested MCP connectivity check from this worker Pod.", map[string]any{
 			"requestId": map[string]string{"type": "string"},
@@ -178,7 +159,9 @@ func agentTools() []map[string]any {
 			"id": map[string]string{"type": "string"}, "content": map[string]string{"type": "string"}}, "id", "content"),
 		mcpTool("report_turn_progress", "Stream the current worker Pod's working turn text and MCP calls to open views of its own Task.", map[string]any{
 			"id": map[string]string{"type": "string"}, "content": map[string]string{"type": "string"},
-			"thinking": map[string]string{"type": "string"},
+			"thinking":      map[string]string{"type": "string"},
+			"promptBytes":   map[string]any{"type": "integer", "minimum": 0, "maximum": 1_000_000_000_000},
+			"contextTokens": map[string]any{"type": "integer", "minimum": 0, "maximum": 1_000_000_000_000},
 			"tools": map[string]any{"type": "array", "maxItems": 30, "items": map[string]any{"type": "object", "properties": map[string]any{
 				"server": map[string]string{"type": "string"}, "tool": map[string]string{"type": "string"},
 				"args": map[string]string{"type": "string"}, "status": map[string]any{"type": "string", "enum": []string{"running", "done", "failed"}}}}},
@@ -192,6 +175,8 @@ func agentTools() []map[string]any {
 				"durationMs":       map[string]any{"type": "integer", "minimum": 0},
 				"apiDurationMs":    map[string]any{"type": "integer", "minimum": 0},
 				"inputTokens":      map[string]any{"type": "integer", "minimum": 0},
+				"promptBytes":      map[string]any{"type": "integer", "minimum": 0, "maximum": 1_000_000_000_000},
+				"contextTokens":    map[string]any{"type": "integer", "minimum": 0, "maximum": 1_000_000_000_000},
 				"outputTokens":     map[string]any{"type": "integer", "minimum": 0},
 				"cacheReadTokens":  map[string]any{"type": "integer", "minimum": 0},
 				"cacheWriteTokens": map[string]any{"type": "integer", "minimum": 0}}}}, "id", "summary", "completedAt"),
@@ -208,71 +193,33 @@ func agentTools() []map[string]any {
 }
 
 func (h *Handler) agentMCP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
 	scope, err := h.authenticateWorker(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
 		http.Error(w, "worker authentication failed", http.StatusUnauthorized)
 		return
 	}
-	var request mcpRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&request); err != nil || request.JSONRPC != "2.0" {
-		http.Error(w, "invalid JSON-RPC request", http.StatusBadRequest)
-		return
-	}
-	if len(request.ID) == 0 {
-		w.WriteHeader(http.StatusAccepted)
-		return
-	}
-	var result any
-	switch request.Method {
-	case "initialize":
-		result = map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{"tools": map[string]any{}},
-			"serverInfo": map[string]string{"name": "agent-operator", "title": "Agent", "version": "1"},
-			"instructions": "Reports this worker's Task title, progress and turn results, and lists, creates and completes Tasks of the same Agent. " +
-				"Task, Agent and namespace come from the worker's token, not tool arguments."}
-	case "ping":
-		result = map[string]any{}
-	case "tools/list":
-		result = map[string]any{"tools": agentTools()}
-	case "tools/call":
-		var call struct {
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-		}
-		if json.Unmarshal(request.Params, &call) != nil {
-			err = errors.New("invalid tool call")
-			break
-		}
-		start := time.Now()
-		result, err = h.callAgentTool(r.Context(), scope, call.Name, call.Arguments)
-		outcome, tool := "ok", "unknown"
-		if err != nil {
-			outcome = "error"
-		}
-		if knownAgentTool(call.Name) {
-			tool = call.Name
-		}
-		observeSince(agentMCPCallDuration.WithLabelValues(tool, outcome), start)
-	default:
-		err = errors.New("unknown method")
-	}
-	response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
-	if err != nil {
-		response["error"] = map[string]any{"code": -32602, "message": err.Error()}
-	} else {
-		response["result"] = result
-	}
-	_ = json.NewEncoder(w).Encode(response)
+	// report_turn_start accepts 1,000 input IDs of up to 160 bytes each,
+	// including JSON escaping.
+	mcpserver.Server{Name: "agent-operator", Title: "Agent", MaxBody: 1 << 20, Tools: agentTools(),
+		Instructions: "Reports this worker's Task title, progress and turn results, and lists, creates and completes Tasks of the same Agent. " +
+			"Task, Agent and namespace come from the worker's token, not tool arguments.",
+		Call: func(name string, args json.RawMessage) (any, error) {
+			start := time.Now()
+			result, err := h.callAgentTool(r.Context(), scope, name, args)
+			outcome, tool := "ok", "unknown"
+			if err != nil {
+				outcome = "error"
+			}
+			if knownAgentTool(name) {
+				tool = name
+			}
+			observeSince(agentMCPCallDuration.WithLabelValues(tool, outcome), start)
+			return result, err
+		},
+	}.Serve(w, r)
 }
 
-func mcpText(value any) (any, error) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"content": []map[string]string{{"type": "text", "text": string(data)}}}, nil
-}
+func mcpText(value any) (any, error) { return mcpserver.Text(value, false), nil }
 
 func decodeToolArgs(raw json.RawMessage, target any) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -393,10 +340,11 @@ func (h *Handler) callAgentTool(ctx context.Context, scope *workerScope, name st
 		return mcpText(map[string]any{"title": title})
 	case "report_turn_start":
 		var arg struct {
-			ID         string
-			MessageIDs []string
+			ID          string
+			MessageIDs  []string
+			PromptBytes *int64
 		}
-		if decodeToolArgs(raw, &arg) != nil || len(arg.ID) > 160 || len(arg.MessageIDs) > 1000 {
+		if decodeToolArgs(raw, &arg) != nil || len(arg.ID) > 160 || len(arg.MessageIDs) > 1000 || !validTurnMetrics(&agentsv1alpha1.TurnMetrics{PromptBytes: arg.PromptBytes}) {
 			return nil, errors.New("invalid turn start")
 		}
 		for _, id := range arg.MessageIDs {
@@ -416,7 +364,7 @@ func (h *Handler) callAgentTool(ctx context.Context, scope *workerScope, name st
 			if current.Status.WorkerPodUID != string(scope.Pod.UID) || current.Spec.Suspend {
 				return errors.New("worker is no longer current")
 			}
-			if current.Status.Activity != "working" || current.Status.TurnID != arg.ID || current.Status.TurnStartedAt == nil {
+			if current.Status.TurnID != arg.ID || current.Status.TurnStartedAt == nil {
 				now := metav1.Now()
 				current.Status.TurnStartedAt = &now
 				current.Status.TurnID = arg.ID
@@ -436,6 +384,7 @@ func (h *Handler) callAgentTool(ctx context.Context, scope *workerScope, name st
 				}
 			}
 			current.Status.Activity = "working"
+			current.Status.TurnPromptBytes = arg.PromptBytes
 			return h.Client.Status().Update(ctx, &current)
 		})
 		if err != nil {
@@ -468,21 +417,42 @@ func (h *Handler) callAgentTool(ctx context.Context, scope *workerScope, name st
 		}
 		return mcpText(map[string]any{"recorded": true})
 	case "report_turn_progress":
-		// Streamed text goes only to open browsers; the conversation stores the
-		// turn's full text once its result arrives.
+		// SSE remains immediate; bounded checkpoints survive suspend and reload.
 		var arg struct {
 			ID, Content, Thinking, Backend, Model string
 			Tools                                 []turnTool
+			PromptBytes, ContextTokens            *int64
 		}
 		if decodeToolArgs(raw, &arg) != nil || arg.ID == "" || len(arg.ID) > 160 || len(arg.Content) > 8000 || len(arg.Thinking) > 8000 ||
-			strings.TrimSpace(arg.Content) == "" && strings.TrimSpace(arg.Thinking) == "" && len(arg.Tools) == 0 && arg.Model == "" || !validTurnTools(arg.Tools) ||
-			!validBackend(arg.Backend) || len(arg.Model) > 200 {
+			strings.TrimSpace(arg.Content) == "" && strings.TrimSpace(arg.Thinking) == "" && len(arg.Tools) == 0 && arg.Model == "" && arg.PromptBytes == nil && arg.ContextTokens == nil || !validTurnTools(arg.Tools) ||
+			!validBackend(arg.Backend) || len(arg.Model) > 200 || !validTurnMetrics(&agentsv1alpha1.TurnMetrics{PromptBytes: arg.PromptBytes, ContextTokens: arg.ContextTokens}) {
 			return nil, errors.New("invalid turn progress")
+		}
+		if scope.Task.Status.TurnID != arg.ID {
+			return nil, errors.New("turn is no longer current")
+		}
+		if saved := scope.Task.Status.TurnProgress; saved == nil || saved.ID != arg.ID || time.Since(saved.UpdatedAt.Time) >= time.Second {
+			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				var current agentsv1alpha1.Task
+				if err := h.Client.Get(ctx, client.ObjectKeyFromObject(&scope.Task), &current); err != nil {
+					return err
+				}
+				if current.Status.WorkerPodUID != string(scope.Pod.UID) || current.Status.TurnID != arg.ID {
+					return errors.New("turn is no longer current")
+				}
+				current.Status.CheckpointTurn(&agentsv1alpha1.TaskTurnProgress{ID: arg.ID, Content: arg.Content, Thinking: arg.Thinking,
+					Tools: arg.Tools, Backend: arg.Backend, Model: arg.Model, PromptBytes: arg.PromptBytes, ContextTokens: arg.ContextTokens, UpdatedAt: metav1.Now()})
+				return h.Client.Status().Update(ctx, &current)
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 		if scope.Task.Status.Activity == "working" && h.Events != nil {
 			if topic := taskAgentTopic(&scope.Task); topic != "" {
 				h.Events.publishTurn(topic, turnText{Namespace: scope.Task.Namespace, Task: scope.Task.Name, Turn: arg.ID,
-					Content: arg.Content, Thinking: arg.Thinking, Tools: arg.Tools, Backend: arg.Backend, Model: arg.Model})
+					Content: arg.Content, Thinking: arg.Thinking, Tools: arg.Tools, Backend: arg.Backend, Model: arg.Model,
+					PromptBytes: arg.PromptBytes, ContextTokens: arg.ContextTokens})
 			}
 		}
 		return mcpText(map[string]any{"streamed": true})
@@ -498,8 +468,14 @@ func (h *Handler) callAgentTool(ctx context.Context, scope *workerScope, name st
 		// A replacement worker replays the receipt of a turn its predecessor
 		// finished but could not report, so a result may predate this Pod.
 		at, err := time.Parse(time.RFC3339Nano, arg.CompletedAt)
-		if err != nil || at.After(time.Now().Add(5*time.Minute)) || at.Before(scope.Task.CreationTimestamp.Time.Add(-time.Minute)) {
+		if err != nil || at.After(time.Now().Add(5*time.Minute)) {
 			return nil, errors.New("invalid completion time")
+		}
+		// A retained workspace may contain completed receipts older than this
+		// Task object. Let the worker acknowledge their inputs without importing
+		// historical responses or applying an old credit-exhaustion suspension.
+		if at.Before(scope.Task.CreationTimestamp.Time.Add(-time.Minute)) {
+			return mcpText(map[string]any{"recorded": false, "reason": "completion_predates_task"})
 		}
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			var current agentsv1alpha1.Task

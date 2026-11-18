@@ -87,10 +87,13 @@ spec:
         app: agent-devices
     spec:
       serviceAccountName: agent-devices
+      {{- include "agent.imagePullSecrets" . | nindent 6 }}
       automountServiceAccountToken: true
       hostUsers: false
       securityContext:
         runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -126,6 +129,10 @@ apiVersion: codemowers.ai/v1alpha1
 kind: ClusterMCPServer
 metadata:
   name: devices
+  annotations:
+    kubernetes.io/description: >-
+      Runs commands and reads and edits files on the Devices, machines
+      connected through `device-agent`, in the worker's namespace.
 spec:
   url: {{ printf "http://agent-devices.%s.svc.cluster.local:8080/mcp" .Release.Namespace | quote }}
 ---

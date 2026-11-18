@@ -15,7 +15,7 @@ spec:
         'deliveryID': sha256Hex(rawBody),
         'type': body.status,
         'actor': 'Alertmanager',
-        'text': '[' + body.status + ':' + string(size(body.alerts)) + '] ' +
+        'text': '[' + body.status + ':' + string(size(body.alerts) + (has(body.truncatedAlerts) ? int(body.truncatedAlerts) : 0)) + '] ' +
           (has(body.commonLabels.alertname) ? body.commonLabels.alertname : 'alerts') +
           (has(body.commonAnnotations.summary) ?
             ': ' + body.commonAnnotations.summary : ''),

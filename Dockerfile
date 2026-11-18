@@ -1,4 +1,5 @@
 FROM node:24.22.0-trixie-slim AS node-runtime
+FROM golang:1.27.4 AS go-runtime
 
 FROM node-runtime AS dependencies
 WORKDIR /app
@@ -10,6 +11,8 @@ RUN npm prune --omit=dev
 
 FROM ubuntu:26.04 AS toolchain
 COPY --from=node-runtime /usr/local /usr/local
+COPY --from=go-runtime /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git openssh-client bash coreutils findutils tar unzip ripgrep jq curl python3 python3-venv python3-pip make g++ \
     && rm -rf /var/lib/apt/lists/*
 # Pinned static CLIs for the build host's architecture. runner/checksums.sha256
@@ -60,5 +63,6 @@ CMD ["node", "/app/mailbox/imap.js"]
 FROM toolchain AS runner
 WORKDIR /app
 COPY --from=runtime /app /app
+RUN go version && skaffold version
 EXPOSE 8080
 CMD ["node", "/app/src/task-worker-main.js"]

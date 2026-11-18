@@ -192,6 +192,10 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
 .message-queued { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; color: var(--muted); }
 .live-thinking { margin-bottom: 12px; color: var(--muted); }
 .live-thinking summary { cursor: pointer; }
+.prompt-inspector { width: min(960px, 90vw); max-height: 90vh; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+.prompt-inspector::backdrop { background: #0008; }
+.prompt-inspector textarea { width: 100%; height: 55vh; font-family: monospace; white-space: pre; }
+.prompt-inspector-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .compose-hint { color: var(--muted); font-size: 11px; }
 .chat-compose.read-only { color: var(--muted); font-size: 12px; }
 
@@ -259,6 +263,8 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
       <p id="modelNote" class="model-note"></p>
       <label for="objective">Objective</label>
       <textarea id="objective" maxlength="128000" placeholder="Describe the work, or choose a draft above."></textarea>
+      <button id="taskContextButton" type="button" onclick="loadTaskContext(true)">Build task text from MCP descriptions</button>
+      <p id="taskContextNote" class="draft-note" role="status"></p>
       <p id="draftNote" class="draft-note"></p>
       <div id="agentCapabilities" class="agent-capabilities" aria-live="polite"></div>
       <div id="agentWebhookSetup" aria-live="polite"></div>
@@ -268,6 +274,13 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
   <section id="detail" tabindex="-1" hidden></section>
 </main>
 <button id="sidebarBackdrop" class="sidebar-backdrop" type="button" aria-label="Close task menu" tabindex="-1" hidden></button>
+<dialog id="promptInspector" class="prompt-inspector" aria-labelledby="promptInspectorTitle">
+  <h2 id="promptInspectorTitle">Worker prompt</h2>
+  <p>The exact prompt sent to the coding CLI. The CLI adds its system instructions, session history and tool schemas.</p>
+  <p id="promptInspectorStatus" role="status"></p>
+  <textarea id="promptInspectorText" readonly aria-label="Exact worker prompt" spellcheck="false"></textarea>
+  <div class="prompt-inspector-actions"><button id="copyWorkerPrompt" type="button" disabled>Copy prompt</button><button id="closePromptInspector" type="button">Close</button></div>
+</dialog>
 <script src="/markdown.bundle.js"></script>
 <script src="/taglines.js"></script>
 <script src="/sidebar-resize.js"></script>
@@ -278,10 +291,66 @@ let authRedirecting = false, loadPromise = null, refreshPromise = null, streamCo
 let needsAgents = false, needsTasks = false;
 let lastAgents = '', lastTasks = '';
 let currentUser = null, drafts = [], chosenDraft = '';
+let mcpTaskContext = '', contextAgent = '', generatedTaskText = '', contextLoading = false;
+function taskGoal(text) {
+  text = text.trim();
+  return text.startsWith('Goal:\n') ? text.slice(6).split('\n\nAvailable MCP servers:')[0].trim() : text;
+}
+function taskText(goal) {
+  return mcpTaskContext ? `Goal:\n${goal}\n\n${mcpTaskContext}` : goal;
+}
+async function loadTaskContext(force = false) {
+  const agent = activeAgent();
+  if (!agent) return;
+  const key = `${agent.namespace}/${agent.name}`;
+  if (!force && contextAgent === key) return;
+  const objective = document.getElementById('objective');
+  const previous = generatedTaskText;
+  const replace = force || !objective.value.trim() || objective.value === previous;
+  const goal = force ? taskGoal(objective.value) : '';
+  contextAgent = key; contextLoading = true;
+  renderAgentSuspend();
+  const note = document.getElementById('taskContextNote'); note.textContent = 'Loading MCP purposes…';
+  try {
+    const response = await apiFetch(`/api/agents/${encodeURIComponent(agent.namespace)}/${encodeURIComponent(agent.name)}/task-context`);
+    if (!response.ok) throw new Error(await apiError(response));
+    const data = await response.json();
+    if (contextAgent !== key) return;
+    mcpTaskContext = data.context;
+    if (replace && (force || !objective.value.trim() || objective.value === previous)) {
+      generatedTaskText = taskText(goal); objective.value = generatedTaskText;
+    }
+    note.textContent = 'MCP purposes are editable task context. Describe your goal above before starting.';
+  } catch (error) { if (contextAgent === key) note.textContent = error.message; }
+  finally { if (contextAgent === key) { contextLoading = false; renderAgentSuspend(); } }
+}
 let discoveredModels = [], visibleModels = [], activeModelOption = -1;
 let idleCountdownTimer = null;
 // Streamed text of working turns, kept only in this page; the result stores it.
 const turnTexts = new Map();
+async function inspectPrompt(task) {
+  const dialog = document.getElementById('promptInspector');
+  const text = document.getElementById('promptInspectorText');
+  const status = document.getElementById('promptInspectorStatus');
+  const copy = document.getElementById('copyWorkerPrompt');
+  const controller = new AbortController();
+  text.value = ''; copy.disabled = true; status.textContent = 'Reading prompt from worker…';
+  dialog.onclose = () => { controller.abort(); text.value = ''; };
+  document.getElementById('closePromptInspector').onclick = () => dialog.close();
+  copy.onclick = async () => {
+    try { await navigator.clipboard.writeText(text.value); status.textContent = 'Prompt copied'; }
+    catch { text.focus(); text.select(); status.textContent = 'Press Ctrl+C to copy the selected prompt'; }
+  };
+  dialog.showModal();
+  try {
+    const response = await apiFetch(`/api/tasks/${encodeURIComponent(task.namespace)}/${encodeURIComponent(task.name)}/prompt`, {signal: controller.signal});
+    if (!response.ok) throw new Error(await apiError(response, 'Prompt could not be read'));
+    const content = await response.text();
+    if (!dialog.open || controller.signal.aborted) return;
+    text.value = content; copy.disabled = false;
+    status.textContent = `${new TextEncoder().encode(content).length.toLocaleString()} bytes · ${task.namespace}/${task.name}`;
+  } catch (error) { if (!controller.signal.aborted) status.textContent = error.message; }
+}
 const wakePrompt = 'Review the Task objective and recent context, then continue with the next useful step.';
 const status = message => { document.getElementById('authStatus').textContent = message; };
 const backendLabel = backend => ({claude: 'Claude', codex: 'Codex', opencode: 'OpenCode'})[backend] || backend;
@@ -345,6 +414,7 @@ setSidebar(false);
 window.installSidebarResize(document.getElementById('sidebarResize'), sidebar, mobileSidebar);
 window.rotateTaglines(document.getElementById('rotatingTagline'));
 document.getElementById('newTaskButton').onclick = () => openWelcome();
+document.getElementById('objective').addEventListener('input', () => renderAgentSuspend());
 document.getElementById('activeAgentSelect').onchange = changeActiveAgent;
 document.getElementById('agentSuspend').onclick = toggleAgentSuspend;
 document.getElementById('identity').onclick = signOut;
@@ -467,7 +537,7 @@ function renderDrafts() {
   const blankTitle = document.createElement('strong'); blankTitle.textContent = 'Start from scratch';
   const blankNote = document.createElement('small'); blankNote.textContent = 'Write a new objective.';
   blank.append(blankTitle, blankNote);
-  blank.onclick = () => { chosenDraft = ''; document.getElementById('objective').value = ''; document.getElementById('draftNote').textContent = ''; renderDrafts(); document.getElementById('objective').focus(); };
+  blank.onclick = () => { chosenDraft = ''; generatedTaskText = taskText(''); document.getElementById('objective').value = generatedTaskText; document.getElementById('draftNote').textContent = ''; renderDrafts(); renderAgentSuspend(); document.getElementById('objective').focus(); };
   gallery.append(blank);
   for (const draft of drafts) {
     const button = document.createElement('button'); button.type = 'button';
@@ -477,9 +547,9 @@ function renderDrafts() {
     button.append(title, note);
     button.onclick = () => {
       chosenDraft = draft.id;
-      document.getElementById('objective').value = 'Implement ' + draft.title + '.\n\n' + draft.content;
+      document.getElementById('objective').value = taskText('Implement ' + draft.title + '.\n\n' + draft.content);
       document.getElementById('draftNote').textContent = 'Draft text copied into this Task. You can edit it before starting.';
-      renderDrafts(); document.getElementById('objective').focus();
+      renderDrafts(); renderAgentSuspend(); document.getElementById('objective').focus();
     };
     gallery.append(button);
   }
@@ -716,7 +786,8 @@ function showTurnText(data) {
   const key = text.namespace + '/' + text.task;
   turnTexts.set(key, {turn: text.turn, content: text.content, tools: Array.isArray(text.tools) ? text.tools : [],
     thinking: typeof text.thinking === 'string' ? text.thinking : '',
-    backend: typeof text.backend === 'string' ? text.backend : '', model: typeof text.model === 'string' ? text.model : ''});
+    backend: typeof text.backend === 'string' ? text.backend : '', model: typeof text.model === 'string' ? text.model : '',
+    promptBytes: text.promptBytes, contextTokens: text.contextTokens});
   if (selectedDetail && selectedDetail.namespace + '/' + selectedDetail.name === key && taskBusy(selectedDetail) === 'Working') {
     renderDetail(selectedDetail);
   }
@@ -749,7 +820,7 @@ function renderAgentSuspend() {
   const button = document.getElementById('agentSuspend');
   const agent = activeAgent();
   const create = document.getElementById('createTaskButton');
-  create.disabled = !agent?.canPrompt;
+  create.disabled = !agent?.canPrompt || contextLoading || !taskGoal(document.getElementById('objective').value);
   create.title = agent && !agent.canPrompt ? 'Creating Tasks requires the prompt permission on this Agent' : '';
   button.hidden = !agent || !agent.canSuspend && !agent.suspend;
   if (button.hidden) return;
@@ -887,6 +958,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now device-agent`);
 }
 
 function renderAgentCapabilities() {
+  void loadTaskContext();
   const host = document.getElementById('agentCapabilities');
   host.replaceChildren();
   const [name, namespace] = document.getElementById('activeAgentSelect').value.split('|');
@@ -1102,8 +1174,36 @@ function taskBusy(task) {
   return task.activity === 'idle' ? '' : 'Starting worker';
 }
 
-function spinner() {
+function appendTurnTranscript(body, live, existing, includeContent = true) {
+    if (live?.thinking?.trim()) {
+      const thinking = document.createElement('details'); thinking.className = 'live-thinking';
+      thinking.open = existing?.querySelector('.live-thinking')?.open ?? true;
+      const label = document.createElement('summary'); label.textContent = 'Thinking';
+      const text = document.createElement('div'); text.append(window.renderAgentMarkdown(live.thinking));
+      thinking.append(label, text); body.append(thinking);
+    }
+    if (includeContent && live?.content?.trim()) body.append(window.renderAgentMarkdown(live.content));
+    // MCP calls of this turn, shown only while it runs: server · tool and arguments.
+    if (live?.tools.length) {
+      const calls = document.createElement('ul'); calls.className = 'tool-calls';
+      for (const call of live.tools) {
+        const item = document.createElement('li'); item.className = 'tool-call ' + call.status;
+        const name = document.createElement('code'); name.textContent = `${call.server} · ${call.tool}`;
+        item.append(name);
+        if (call.args && call.args !== '{}') {
+          const args = document.createElement('span'); args.className = 'tool-args'; args.textContent = call.args;
+          item.append(' ', args);
+        }
+        calls.append(item);
+      }
+      body.append(calls);
+    }
+}
+
+function spinner(startedAt) {
   const element = document.createElement('span'); element.className = 'spinner'; element.setAttribute('aria-hidden', 'true');
+  const start = Date.parse(startedAt || '');
+  if (Number.isFinite(start)) element.style.animationDelay = `-${Math.max(0, Date.now() - start) / 1000}s`;
   return element;
 }
 
@@ -1157,10 +1257,33 @@ function renderDetail(task) {
   const heading = document.createElement('div'); heading.className = 'chat-heading';
   const title = document.createElement('h2'); title.textContent = task.title || task.name;
   heading.append(title);
+  const inspect = document.createElement('button'); inspect.type = 'button'; inspect.className = 'btn-control';
+  inspect.textContent = 'Inspect prompt'; inspect.disabled = !task.workerPod || task.phase !== 'Running';
+  inspect.title = !inspect.disabled ? 'Read and copy the latest prompt from this worker' : 'Available while the worker is running';
+  inspect.onclick = () => inspectPrompt(task); heading.append(inspect);
   const agent = agents.find(item => item.name === task.agentName && item.namespace === task.namespace);
   // Readers without the prompt or suspend verb get no controls for them.
   const canPrompt = !!agent?.canPrompt, canSuspend = !!agent?.canSuspend;
   const agentSuspended = !!agent?.suspend && !task.suspended;
+  const commitView = compose => {
+    const headKey = JSON.stringify([task.title, task.agentName, task.phase, task.activity, task.suspended,
+      task.completed, task.workerPod, task.workerPodUid, task.disabledMcps, task.mcpProbe,
+      task.externalReferences, task.canDelete, agent]);
+    const composeKey = JSON.stringify([canPrompt, taskBusy(task), task.completed, task.suspended, agentSuspended]);
+    if (reused) {
+      // A live frame must never remove the button between pointer-down and
+      // pointer-up, or replace a textarea while a user is composing a message.
+      if (existing.dataset.headKey !== headKey) existing.querySelector('.chat-head').replaceWith(head);
+      existing.querySelector('.chat-history').replaceWith(history);
+      if (existing.dataset.composeKey !== composeKey) existing.querySelector('.chat-compose').replaceWith(compose);
+      existing.dataset.headKey = headKey; existing.dataset.composeKey = composeKey;
+    } else {
+      chat.dataset.headKey = headKey; chat.dataset.composeKey = composeKey;
+      chat.append(head, history, compose); host.replaceChildren(chat);
+    }
+    history.scrollTop = stick ? history.scrollHeight : scroll;
+    if (focused) host.querySelector('#promptInput')?.focus();
+  };
   const probe = document.createElement('div'); probe.className = 'mcp-probe';
   const report = task.mcpProbe;
   const disabledMcps = new Set(task.disabledMcps || []);
@@ -1263,7 +1386,7 @@ function renderDetail(task) {
   };
   const controls = [];
   if (canPrompt && task.phase === 'Running' && task.activity === 'working' && !task.suspended) {
-    controls.push(control('Stop', 'Interrupt the current turn; the worker stays available for follow-ups', {path: 'stop'}));
+    controls.push(control('Stop', 'Stop this turn and its worker; workspace and session are kept for follow-ups', {path: 'stop'}));
   }
   if (canSuspend && !task.completed) {
     controls.push(task.suspended
@@ -1278,12 +1401,20 @@ function renderDetail(task) {
   const headActions = document.createElement('div'); headActions.className = 'chat-head-actions'; headActions.append(probe, ...controls, ...(task.canDelete ? [remove] : []));
   head.append(heading, headActions);
   const history = document.createElement('div'); history.className = 'chat-history'; history.id = 'timeline';
+  const busy = taskBusy(task);
+  const saved = task.turnProgress;
+  const memory = turnTexts.get(currentKey);
+  const live = memory?.turn === task.turnId ? memory : saved?.id === task.turnId ? saved : null;
   const messages = [{id: 'objective', role: task.objectiveSource === 'webhook' ? 'external' : 'user',
     source: task.objectiveSource || 'web', actor: 'Objective', content: task.objective, createdAt: task.createdAt}, ...(task.conversation || [])];
   if (task.summary && !task.conversation?.some(message => message.role === 'agent' && message.content === task.summary)) {
     messages.push({id: 'summary', role: 'agent', actor: task.agentName, content: task.summary, createdAt: task.summaryAt});
   }
+  if (busy !== 'Working' && live && !messages.some(message => message.id === (live.id || live.turn))) {
+    messages.push({id: live.id || live.turn, role: 'agent', partial: true, content: live.content || '', backend: live.backend, model: live.model, createdAt: task.turnStartedAt});
+  }
   for (const message of messages) {
+    if (busy === 'Working' && message.partial && message.id === task.turnId) continue;
     if (message.role === 'system') {
       const activity = document.createElement('div'); activity.className = 'message system';
       const time = message.createdAt ? formatTime(message.createdAt) : '';
@@ -1335,6 +1466,8 @@ function renderDetail(task) {
       const value = count(metrics?.[key]);
       if (value !== null) usage.push(`${value} ${label}`);
     }
+    const context = contextSizeLabel(metrics);
+    if (context) usage.push(context);
     meta.append(author);
     let sourceNode = document.createTextNode(sourceLabel);
     if (message.role === 'external' && message.url && sourceLabel) {
@@ -1351,43 +1484,21 @@ function renderDetail(task) {
       + (usage.length ? ' · ' + usage.join(' · ') : '') + (time ? ' · ' + time : '')));
     const body = document.createElement('div'); body.className = 'message-body';
     body.append(window.renderAgentMarkdown(message.content));
+    if (message.id === saved?.id) appendTurnTranscript(body, saved, existing, false);
+    if (message.partial) meta.append(document.createTextNode(' · interrupted'));
     if (message.deliveryState === 'queued') {
       const queued = document.createElement('span'); queued.className = 'message-queued';
       queued.setAttribute('role', 'status'); queued.append(spinner(), 'Queued'); meta.append(queued);
     }
     bubble.append(meta, body); history.append(bubble);
   }
-  const busy = taskBusy(task);
-  if (busy !== 'Working') turnTexts.delete(currentKey);
-  const live = turnTexts.get(currentKey);
   if (busy === 'Working') {
     const bubble = document.createElement('article'); bubble.className = 'message agent';
     const meta = document.createElement('div'); meta.className = 'message-meta';
     const author = document.createElement('span'); author.className = 'message-author'; author.textContent = task.agentName;
     const body = document.createElement('div'); body.className = 'message-body';
-    if (live?.thinking?.trim()) {
-      const thinking = document.createElement('details'); thinking.className = 'live-thinking';
-      thinking.open = existing?.querySelector('.live-thinking')?.open ?? true;
-      const label = document.createElement('summary'); label.textContent = 'Thinking';
-      const text = document.createElement('div'); text.append(window.renderAgentMarkdown(live.thinking));
-      thinking.append(label, text); body.append(thinking);
-    }
-    if (live?.content.trim()) body.append(window.renderAgentMarkdown(live.content));
-    // MCP calls of this turn, shown only while it runs: server · tool and arguments.
-    if (live?.tools.length) {
-      const calls = document.createElement('ul'); calls.className = 'tool-calls';
-      for (const call of live.tools) {
-        const item = document.createElement('li'); item.className = 'tool-call ' + call.status;
-        const name = document.createElement('code'); name.textContent = `${call.server} · ${call.tool}`;
-        item.append(name);
-        if (call.args && call.args !== '{}') {
-          const args = document.createElement('span'); args.className = 'tool-args'; args.textContent = call.args;
-          item.append(' ', args);
-        }
-        calls.append(item);
-      }
-      body.append(calls);
-    }
+    appendTurnTranscript(body, live, existing);
+    const context = contextSizeLabel({...live, promptBytes: live?.promptBytes ?? task.turnPromptBytes}) || 'Context: awaiting usage';
     const liveModel = live?.backend ? ' · ' + backendLabel(live.backend) + (live.model ? ' · ' + live.model : '') : '';
     const working = document.createElement('div'); working.className = 'working-status';
     working.setAttribute('role', 'status');
@@ -1395,10 +1506,11 @@ function renderDetail(task) {
     const updateWorking = () => {
       const start = Date.parse(task.turnStartedAt || '');
       const seconds = Number.isFinite(start) ? Math.max(0, Math.floor((Date.now() - start) / 1000)) : null;
-      elapsed.textContent = seconds === null ? 'Working' : `Working · ${Math.floor(seconds / 60)} min ${seconds % 60}s`;
+      elapsed.textContent = (seconds === null ? 'Working' : `Working · ${Math.floor(seconds / 60)} min ${seconds % 60}s`)
+        + (context ? ` · ${context}` : '');
     };
     updateWorking(); idleCountdownTimer = setInterval(updateWorking, 1000);
-    working.append(spinner(), elapsed); body.append(working);
+    working.append(spinner(task.turnStartedAt), elapsed); body.append(working);
     meta.append(author, document.createTextNode(' · working' + liveModel)); bubble.append(meta, body); history.append(bubble);
   } else if (busy) {
     // The operator's own lifecycle line (such as "Starting worker <Pod>") gets
@@ -1423,8 +1535,7 @@ function renderDetail(task) {
   if (!canPrompt) {
     const readOnly = document.createElement('div'); readOnly.className = 'chat-compose read-only';
     readOnly.textContent = 'Read-only: prompting requires the prompt permission on this Agent.';
-    chat.append(head, history, readOnly); host.replaceChildren(chat);
-    history.scrollTop = stick ? history.scrollHeight : scroll;
+    commitView(readOnly);
     return;
   }
   const compose = document.createElement('div'); compose.className = 'chat-compose';
@@ -1442,15 +1553,13 @@ function renderDetail(task) {
     interrupt.onclick = () => sendPrompt(task.namespace, task.name, false); actions.append(interrupt);
   }
   compose.append(input, actions);
-  chat.append(head, history, compose); host.replaceChildren(chat);
-  history.scrollTop = stick ? history.scrollHeight : scroll;
-  if (focused) input.focus();
+  commitView(compose);
 }
 
 async function createTask() {
   const sel = document.getElementById('activeAgentSelect').value;
   const obj = document.getElementById('objective').value.trim();
-  if (!sel || !obj) return alert('Select an agent and enter an objective.');
+  if (!sel || !taskGoal(obj)) return alert('Describe the goal and expected result before starting.');
   const [agentName, agentNamespace] = sel.split('|');
   const modelName = document.getElementById('modelSelect').value.trim();
   const res = await apiFetch('/api/tasks', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -1499,8 +1608,25 @@ function formatTime(value) {
 // Endpoint names are identifiers in CLI tool names. Show the server's own
 // serverInfo.title, or the capitalized name before the first probe.
 function mcpLabel(name, serverTitle) {
-  return serverTitle || name.split(/[_-]+/).filter(Boolean).map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
+  if (serverTitle?.trim()) return serverTitle.trim();
+  // Helm registration names can repeat the release and component prefix.
+  const words = name.split(/[_-]+/).filter(Boolean);
+  if (words.length > 1 && words[0].toLowerCase() === words[1].toLowerCase()) words.shift();
+  return words.map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
 }
+
+function contextSizeLabel(metrics) {
+  if (Number.isSafeInteger(metrics?.contextTokens) && metrics.contextTokens >= 0) {
+    return `Context: ${metrics.contextTokens.toLocaleString()} tokens`;
+  }
+  const bytes = metrics?.promptBytes;
+  if (!Number.isSafeInteger(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `Prompt: ${bytes.toLocaleString()} B`;
+  const unit = bytes < 1024 * 1024 ? 'KiB' : 'MiB';
+  const size = bytes / (unit === 'KiB' ? 1024 : 1024 * 1024);
+  return `Prompt: ${size.toLocaleString(undefined, {maximumFractionDigits: 1})} ${unit}`;
+}
+
 
 async function toggleMCP(ns, name, mcp, disabled) {
   await taskAction(ns, name, 'mcps', {name: mcp, disabled});

@@ -46,20 +46,28 @@ type Handler struct {
 	// audiences of the tokens its callers present.
 	HarnessNamespace string
 	// WakeAddr serves the wake endpoint to in-cluster callers.
-	WakeAddr        string
-	Waker           TaskWaker
-	AccessReviews   authclient.AuthorizationV1Interface
-	Verifier        tokenVerifier
-	Reviewer        accessReviewer
-	Issuer          string
-	ClientID        string
-	Origin          string
-	RedirectURI     string
-	ModelHTTPClient *http.Client
-	TokenReviews    authenticationclient.AuthenticationV1Interface
-	WebhookOrigin   string
-	WebhookEnabled  bool
-	DevicesEnabled  bool
+	WakeAddr               string
+	Waker                  TaskWaker
+	AccessReviews          authclient.AuthorizationV1Interface
+	Verifier               tokenVerifier
+	Reviewer               accessReviewer
+	Issuer                 string
+	ClientID               string
+	Origin                 string
+	RedirectURI            string
+	ModelHTTPClient        *http.Client
+	TokenReviews           authenticationclient.AuthenticationV1Interface
+	WebhookOrigin          string
+	WebhookEnabled         bool
+	DevicesEnabled         bool
+	PodIP                  string
+	promptRequests         sync.Map
+	MCPClientID            string
+	PublicBrowserNamespace string
+	PublicBrowserName      string
+	PublicFeedsEnabled     bool
+	publicMCPVerifiers     sync.Map
+	browserSessions        sync.Map
 }
 
 // taskQueue resolves the Task's queue through its Agent's worker ServiceAccount.
@@ -79,6 +87,7 @@ func (h *Handler) Start(ctx context.Context) error {
 	srv := &http.Server{Addr: h.Addr, Handler: h.routes()}
 	mcpMux := http.NewServeMux()
 	mcpMux.HandleFunc("POST /mcp", h.agentMCP)
+	mcpMux.HandleFunc("POST /internal/prompt/{request}", h.receivePrompt)
 	mcpSrv := &http.Server{Addr: h.MCPAddr, Handler: mcpMux}
 	wakeMux := http.NewServeMux()
 	wakeMux.HandleFunc("POST /internal/v1/namespaces/{namespace}/tasks/{name}/wake", h.wakeTask)
@@ -116,12 +125,19 @@ func (h *Handler) Start(ctx context.Context) error {
 func (h *Handler) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /config", h.config)
+	mux.HandleFunc("GET /mcp/client-config", h.publicMCPClientConfig)
+	for _, method := range []string{"GET", "POST", "DELETE"} {
+		mux.HandleFunc(method+" /mcp/{server}", h.publicMCP)
+	}
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp/{server}", h.publicMCPMetadata)
 	mux.HandleFunc("GET /api/agents", h.listAgents)
 	mux.HandleFunc("GET /api/agents/{namespace}/{name}/models", h.listAgentModels)
+	mux.HandleFunc("GET /api/agents/{namespace}/{name}/task-context", h.taskContext)
 	mux.HandleFunc("POST /api/agents/{namespace}/{name}/suspend", h.setAgentSuspend)
 	mux.HandleFunc("GET /api/me", h.me)
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
 	mux.HandleFunc("GET /api/tasks/{namespace}/{name}", h.getTask)
+	mux.HandleFunc("GET /api/tasks/{namespace}/{name}/prompt", h.inspectPrompt)
 	mux.HandleFunc("POST /api/events", h.streamEvents)
 	mux.HandleFunc("POST /api/tasks", h.createTask)
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/prompts", h.sendPrompt)
@@ -144,8 +160,6 @@ func (h *Handler) routes() *http.ServeMux {
 
 //go:embed public/*
 var publicAssets embed.FS
-
-// --- API types ---
 
 type agentItem struct {
 	Name            string                           `json:"name"`
@@ -176,6 +190,8 @@ type taskItem struct {
 	Completed           bool     `json:"completed,omitempty"`
 	DisabledMCPs        []string `json:"disabledMcps,omitempty"`
 	TurnStartedAt       string   `json:"turnStartedAt,omitempty"`
+	TurnID              string   `json:"turnId,omitempty"`
+	TurnPromptBytes     *int64   `json:"turnPromptBytes,omitempty"`
 	LastResultAt        string   `json:"lastResultAt,omitempty"`
 	CreatedAt           string   `json:"createdAt,omitempty"`
 	ObjectiveSource     string   `json:"objectiveSource,omitempty"`
@@ -191,6 +207,7 @@ type taskItem struct {
 
 type taskDetail struct {
 	taskItem
+	TurnProgress       *agentsv1alpha1.TaskTurnProgress   `json:"turnProgress,omitempty"`
 	CanDelete          bool                               `json:"canDelete"`
 	Conversation       []agentsv1alpha1.TaskMessage       `json:"conversation"`
 	ExternalReferences []agentsv1alpha1.ExternalReference `json:"externalReferences"`
@@ -329,8 +346,6 @@ func (h *Handler) agentVerbs(r *http.Request, identity caller, agents []agentsv1
 	return out
 }
 
-// --- Handlers ---
-
 func (h *Handler) listAgents(w http.ResponseWriter, r *http.Request) {
 	identity, ok := h.authenticatedCaller(w, r)
 	if !ok {
@@ -465,7 +480,7 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 	if conversation == nil {
 		conversation = []agentsv1alpha1.TaskMessage{}
 	}
-	jsonOK(w, taskDetail{taskItem: item, CanDelete: canDelete, Conversation: conversation, ExternalReferences: taskExternalReferences(&task), MCPProbe: task.Status.MCPProbe})
+	jsonOK(w, taskDetail{taskItem: item, TurnProgress: task.Status.TurnProgress, CanDelete: canDelete, Conversation: conversation, ExternalReferences: taskExternalReferences(&task), MCPProbe: task.Status.MCPProbe})
 }
 
 func (h *Handler) requestMCPProbe(w http.ResponseWriter, r *http.Request) {
@@ -589,7 +604,7 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, err, 400)
 		return
 	}
-	if req.Objective == "" || req.AgentName == "" || req.AgentNamespace == "" {
+	if taskGoalText(req.Objective) == "" || req.AgentName == "" || req.AgentNamespace == "" {
 		jsonError(w, fmt.Errorf("agentName, agentNamespace and objective are required"), 400)
 		return
 	}
@@ -613,7 +628,7 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	taskName := fmt.Sprintf("%s-%s", slugify(req.Objective), randHex(4))
+	taskName := fmt.Sprintf("%s-%s", slugify(taskGoalText(req.Objective)), randHex(4))
 	task := &agentsv1alpha1.Task{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      taskName,
@@ -714,7 +729,6 @@ func (h *Handler) sendPrompt(w http.ResponseWriter, r *http.Request) {
 		}
 		current.Status.AppendMessage(agentsv1alpha1.TaskMessage{ID: msg.MessageID, Role: "user", Source: "web", Actor: identity.user,
 			Content: req.Body, DeliveryState: deliveryState, CreatedAt: metav1.Now()})
-		// The TaskReconciler ensures a worker Pod is running.
 		current.Status.Events.WakePending = true
 		return h.Client.Status().Update(r.Context(), &current)
 	}); err != nil {
@@ -883,8 +897,8 @@ func (h *Handler) setMCPDisabled(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string][]string{"disabledMcps": disabled})
 }
 
-// stopTurn interrupts the current CLI turn of the running worker. The worker
-// keeps its Pod, PVC and native session for follow-up prompts.
+// stopTurn asks the worker to preserve its partial result and end its
+// container. Its PVC and native session remain available for follow-ups.
 func (h *Handler) stopTurn(w http.ResponseWriter, r *http.Request) {
 	identity, task, ok := h.authorizedTask(w, r, verbPrompt)
 	if !ok {
@@ -983,8 +997,6 @@ func (h *Handler) deleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
-
-// --- Helpers ---
 
 var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
 

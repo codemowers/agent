@@ -6,6 +6,10 @@ imageRepository: ghcr.io/codemowers
 # the latest-tag fallback so it can replace image references with local builds.
 imageDigests: {}
 
+# Existing registry pull Secrets, present in the harness and Agent namespaces.
+# Applied to Pods directly, including workers and Mailboxes.
+imagePullSecrets: []
+
 deviceBridge:
   enabled: false
   secretNames: [agent-device-hifiberry]
@@ -31,6 +35,13 @@ feeds:
     limits:
       memory: 128Mi
       cpu: 200m
+
+# Human OIDC endpoints on the dashboard ingress.
+publicMCP:
+  browser:
+    namespace: ''
+    name: ''
+  feeds: false
 
 bootstrapRbac: true
 

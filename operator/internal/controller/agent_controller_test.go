@@ -225,7 +225,7 @@ func TestWorkerCredentialsStayInWorkerContainer(t *testing.T) {
 		},
 	}
 	pod := (&TaskReconciler{AMQPURL: "amqp://broker", WorkerImage: "registry/agent:build"}).buildWorkerPod("worker-pod", task, agent, "agent-worker", nil,
-		mcpServer{"driftmower", "http://driftmower-mcp/mcp", "driftmower-mcp.driftmower", false})
+		mcpServer{"driftmower", "http://driftmower-mcp/mcp", "driftmower-mcp.driftmower", "", false})
 	if probe := pod.Spec.Containers[0].ReadinessProbe; probe == nil || probe.HTTPGet == nil || probe.HTTPGet.Path != "/readyz" ||
 		len(pod.Spec.Containers[0].Ports) != 1 || pod.Spec.Containers[0].Ports[0].ContainerPort != agentsv1alpha1.WorkerMetricsPort {
 		t.Fatal("worker lacks its metrics port and readiness probe")
@@ -643,8 +643,8 @@ func TestAdvertisedMCPServersNeedUseAndGetOwnTokens(t *testing.T) {
 	if !complete {
 		t.Fatal("successful lookups reported incomplete")
 	}
-	if len(servers) != 3 || servers[0] != (mcpServer{"codemowers", "https://mcp.codemowers.io/mcp", "", false}) ||
-		servers[1].Audience != "agent-devices.harness" || servers[2] != (mcpServer{"driftmower", "http://drift.team.svc:3000/mcp", "drift.team", false}) {
+	if len(servers) != 3 || servers[0] != (mcpServer{"codemowers", "https://mcp.codemowers.io/mcp", "", "", false}) ||
+		servers[1].Audience != "agent-devices.harness" || servers[2] != (mcpServer{"driftmower", "http://drift.team.svc:3000/mcp", "drift.team", "", false}) {
 		t.Fatalf("unexpected attachment: %+v", servers)
 	}
 	task := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "team"}}
@@ -678,7 +678,7 @@ func TestCredentialedMCPServerReadsItsTokenFromTheWorkerEnvironment(t *testing.T
 	agent := &agentsv1alpha1.Agent{Spec: agentsv1alpha1.AgentSpec{CredentialSecretRef: agentsv1alpha1.CredentialSecretRef{Name: "team-credentials"},
 		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker"}}}}}}
 	pod := (&TaskReconciler{HarnessNamespace: "harness"}).buildWorkerPod("worker", task, agent, "worker", nil,
-		mcpServer{"linear", "https://mcp.linear.app/mcp", "", true})
+		mcpServer{"linear", "https://mcp.linear.app/mcp", "", "", true})
 	if _, ok := workerTokens(pod)["mcp/linear"]; ok {
 		t.Fatal("credentialed server also received a ServiceAccount token")
 	}
@@ -757,5 +757,23 @@ func TestReadyWorkerIsIdleUntilItReportsATurn(t *testing.T) {
 	}
 	if _, err := r.syncPhaseFromPod(context.Background(), task, pod); err != nil || activity() != "working" {
 		t.Fatalf("readiness overwrote a reported turn: %v %s", err, task.Status.Activity)
+	}
+}
+
+func TestWorkerRegistryPullSecretsPreserveAgentCredentialsAndChangeConfig(t *testing.T) {
+	task := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "agents"}}
+	agent := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "developer"}, Spec: agentsv1alpha1.AgentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{ImagePullSecrets: []corev1.LocalObjectReference{{Name: "developer-pull"}}, Containers: []corev1.Container{{Name: "worker"}}}}}}
+	r := &TaskReconciler{ImagePullSecrets: []corev1.LocalObjectReference{{Name: "developer-pull"}, {Name: "source-pull"}}}
+	pod := r.buildWorkerPod("worker", task, agent, "sa", nil)
+	if len(pod.Spec.ImagePullSecrets) != 2 || pod.Spec.ImagePullSecrets[0].Name != "developer-pull" || pod.Spec.ImagePullSecrets[1].Name != "source-pull" {
+		t.Fatalf("pull credentials lost or duplicated: %+v", pod.Spec.ImagePullSecrets)
+	}
+	if len(agent.Spec.Template.Spec.ImagePullSecrets) != 1 {
+		t.Fatal("Agent template mutated")
+	}
+	before := r.workerConfigHash(task, agent)
+	r.ImagePullSecrets = nil
+	if before == r.workerConfigHash(task, agent) {
+		t.Fatal("removing promoted pull credentials did not change worker configuration")
 	}
 }

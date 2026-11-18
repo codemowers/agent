@@ -155,8 +155,8 @@ spec:
                 type: integer
               instructions:
                 description: |-
-                  Instructions describes the Agent's role to its workers and leads every
-                  turn's prompt; changes reach the next worker Pod.
+                  Instructions describes the Agent's role to its workers. They lead the
+                  first prompt of each native session and the next prompt after a change.
                 maxLength: 4096
                 type: string
               model:
@@ -276,12 +276,10 @@ spec:
                 type: boolean
               template:
                 description: |-
-                  Template is the pod template for worker pods, identical in structure to
-                  Deployment/StatefulSet spec.template. template.spec is corev1.PodSpec;
-                  template.metadata carries pod-level labels and annotations. The operator:
+                  Template is the worker Pod template. The operator:
                     - deep-copies template and appends workspace PVC and credential volumes
                     - supplies task, model and broker environment to the container named worker
-                    - sets the worker image from the operator deployment's AGENT_WORKER_IMAGE
+                    - sets the worker image from the agent-worker-image ConfigMap
                     - enforces restartPolicy=Never and hostUsers=false
                     - defaults serviceAccountName to "agent-worker-<Agent name>" when empty
                 properties:
@@ -9130,9 +9128,8 @@ spec:
                   rule: has(self.spec)
               volumeClaimTemplates:
                 description: |-
-                  VolumeClaimTemplates is analogous to StatefulSet's volumeClaimTemplates.
-                  The operator stamps one PVC per Task per entry, using metadata.name as the
-                  volume name and PVC name suffix. Mount by name from podSpec.containers[*].volumeMounts.
+                  VolumeClaimTemplates become one PVC per Task per entry, mounted by
+                  metadata.name.
                 items:
                   description: VolumeClaimTemplate follows StatefulSet's metadata/spec
                     claim shape.

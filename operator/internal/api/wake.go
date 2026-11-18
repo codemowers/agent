@@ -10,10 +10,9 @@ import (
 	"unicode"
 
 	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
-	authenticationv1 "k8s.io/api/authentication/v1"
+	"github.com/codemowers/agent/operator/internal/mcpserver"
 	authv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -29,37 +28,27 @@ type TaskWaker interface {
 func (h *Handler) wakeTask(w http.ResponseWriter, r *http.Request) {
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
 	logger := log.FromContext(r.Context()).WithValues("namespace", namespace, "task", name)
-	authorization := r.Header.Get("Authorization")
-	if h.Waker == nil || h.TokenReviews == nil || h.AccessReviews == nil || !strings.HasPrefix(authorization, "Bearer ") {
-		jsonError(w, errors.New("wake token required"), http.StatusUnauthorized)
+	if h.Waker == nil || h.AccessReviews == nil {
+		jsonError(w, errors.New("wake unavailable"), http.StatusServiceUnavailable)
 		return
 	}
-	review, err := h.TokenReviews.TokenReviews().Create(r.Context(), &authenticationv1.TokenReview{
-		Spec: authenticationv1.TokenReviewSpec{Token: strings.TrimPrefix(authorization, "Bearer "), Audiences: []string{agentsv1alpha1.ServiceAudience(agentsv1alpha1.OperatorWakeURL(h.HarnessNamespace))}},
-	}, metav1.CreateOptions{})
+	user, err := mcpserver.Authenticate(r.Context(), h.TokenReviews, r.Header.Get("Authorization"), agentsv1alpha1.ServiceAudience(agentsv1alpha1.OperatorWakeURL(h.HarnessNamespace)))
+	if errors.Is(err, mcpserver.ErrUnavailable) {
+		jsonError(w, err, http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
-		jsonError(w, errors.New("token review unavailable"), http.StatusServiceUnavailable)
-		return
-	}
-	if !review.Status.Authenticated || review.Status.Error != "" {
 		logger.Info("wake rejected", "reason", "token")
 		jsonError(w, errors.New("wake token rejected"), http.StatusUnauthorized)
 		return
 	}
-	user := review.Status.User
-	extra := make(map[string]authv1.ExtraValue, len(user.Extra))
-	for key, values := range user.Extra {
-		extra[key] = authv1.ExtraValue(values)
-	}
-	access, err := h.AccessReviews.SubjectAccessReviews().Create(r.Context(), &authv1.SubjectAccessReview{
-		Spec: authv1.SubjectAccessReviewSpec{User: user.Username, UID: user.UID, Groups: user.Groups, Extra: extra,
-			ResourceAttributes: &authv1.ResourceAttributes{Group: "codemowers.ai", Resource: "tasks", Verb: "wake", Namespace: namespace, Name: name}},
-	}, metav1.CreateOptions{})
-	if err != nil || access.Status.EvaluationError != "" {
+	allowed, err := mcpserver.Allowed(r.Context(), h.AccessReviews, user, authv1.ResourceAttributes{
+		Group: "codemowers.ai", Resource: "tasks", Verb: "wake", Namespace: namespace, Name: name})
+	if err != nil {
 		jsonError(w, errors.New("access review unavailable"), http.StatusServiceUnavailable)
 		return
 	}
-	if !access.Status.Allowed || access.Status.Denied {
+	if !allowed {
 		logger.Info("wake rejected", "reason", "access", "user", user.Username)
 		jsonError(w, errors.New("wake on Task denied"), http.StatusForbidden)
 		return
