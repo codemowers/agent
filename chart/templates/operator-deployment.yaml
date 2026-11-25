@@ -2,6 +2,7 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -25,6 +26,12 @@ rules:
       - mailbindings
     verbs:
       - list
+  # Webhook intake reads the delivery's WebhookBinding by name.
+  - apiGroups: [codemowers.ai]
+    resources:
+      - webhookbindings
+    verbs:
+      - get
   - apiGroups: [codemowers.ai]
     resources:
       - mailboxes
@@ -140,13 +147,14 @@ spec:
           object.metadata.?annotations == oldObject.metadata.?annotations &&
           object.metadata.?finalizers == oldObject.metadata.?finalizers &&
           object.metadata.?ownerReferences == oldObject.metadata.?ownerReferences &&
-          object.spec.?idleSeconds == oldObject.spec.?idleSeconds &&
+          object.spec.?title == oldObject.spec.?title &&
           object.spec.?coalesceSeconds == oldObject.spec.?coalesceSeconds &&
           object.spec.?resourcePrefix == oldObject.spec.?resourcePrefix &&
           object.spec.?credentialSecretRef == oldObject.spec.?credentialSecretRef &&
           object.spec.?instructions == oldObject.spec.?instructions &&
           object.spec.?resources == oldObject.spec.?resources &&
           object.spec.?template == oldObject.spec.?template &&
+          object.spec.?modelProviders == oldObject.spec.?modelProviders &&
           object.spec.?model == oldObject.spec.?model &&
           object.spec.?volumeClaimTemplates == oldObject.spec.?volumeClaimTemplates &&
           object.spec.?gitProviders == oldObject.spec.?gitProviders &&
@@ -164,6 +172,7 @@ spec:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}-events
 rules:
   - apiGroups: ["", events.k8s.io]
@@ -176,6 +185,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}-events
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -190,6 +200,7 @@ subjects:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}
   annotations:
     kubernetes.io/description: >-
@@ -214,7 +225,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: operator
-          image: {{ include "agent.image" (list . "agent-operator") }}
+          image: {{ include "agent.image" (list . "agent") }}
+          command: [/usr/local/bin/agent-operator]
           imagePullPolicy: Always
           securityContext:
             readOnlyRootFilesystem: true
@@ -274,7 +286,7 @@ spec:
             - name: AGENT_WEBHOOK_ORIGIN
               value: {{ .Values.webhook.publicOrigin | quote }}
             {{- end }}
-            {{- range $env, $configMap := dict "AGENT_WORKER_IMAGE" "agent-worker-image" "AGENT_MAILBOX_IMAGE" "agent-mailbox-image" }}
+            {{- range $env, $configMap := dict "AGENT_RUNNER_IMAGE" "agent-runner-image" "AGENT_MAILBOX_IMAGE" "agent-mailbox-image" }}
             - name: {{ $env }}
               valueFrom:
                 configMapKeyRef:
@@ -288,38 +300,17 @@ spec:
                   name: oidc-client-{{ $.Release.Name }}-owner-secrets
                   key: {{ $name }}
             {{- end }}
-            # Only events whose broker-verified user_id is the webhook
-            # receiver's ServiceAccount are routed.
-            {{- if .Values.webhook.enabled }}
-            - name: AGENT_WEBHOOK_PUBLISHER
-              value: system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-webhook
-            {{- end }}
-            - name: AMQP_HOST
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "agent.rabbitmq" . }}-default-user
-                  key: host
-            - name: AMQP_PORT
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "agent.rabbitmq" . }}-default-user
-                  key: port
-            - name: AMQP_USERNAME
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "agent.rabbitmq" . }}-default-user
-                  key: username
-            - name: AMQP_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "agent.rabbitmq" . }}-default-user
-                  key: password
+            - name: HISTORY_LOKI_URL
+              value: {{ .Values.history.lokiURL | quote }}
+            - name: HISTORY_LOKI_TENANT
+              value: {{ .Values.history.tenant | quote }}
           resources:
             {{- toYaml .Values.operator.resources | nindent 12 }}
 ---
 apiVersion: v1
 kind: Service
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}
 spec:
   selector:
@@ -336,11 +327,12 @@ spec:
       targetPort: metrics
 ---
 # The wake endpoint has its own Service, and so its own token audience,
-# agent-operator-wake.<namespace>, distinct from the Agent MCP's.
+# agent-operator-intake.<namespace>, distinct from the Agent MCP's.
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ .Release.Name }}-wake
+  namespace: {{ $.Release.Namespace }}
+  name: {{ .Release.Name }}-intake
 spec:
   selector:
     app: {{ .Release.Name }}
@@ -352,6 +344,7 @@ spec:
 apiVersion: codemowers.cloud/v1
 kind: OIDCClient
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}
 spec:
   displayName: Agent operator
@@ -372,6 +365,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}
 spec:
   tls:
@@ -388,7 +382,7 @@ spec:
                 name: {{ .Release.Name }}
                 port:
                   name: api
-          {{- range $path := list "/config" "/auth/callback" "/drafts.json" "/markdown.bundle.js" "/sidebar-resize.js" "/taglines.js" }}
+          {{- range $path := list "/config" "/auth/callback" "/drafts.json" "/markdown.bundle.js" "/build-log.js" "/favicon.ico" "/sidebar-resize.js" "/taglines.js" }}
           - path: {{ $path }}
             pathType: Exact
             backend:
@@ -427,10 +421,11 @@ spec:
 ---
 # The operator reads the images it starts from these ConfigMaps; their `image`
 # key lets Skaffold rewrite them like container images.
-{{- range $name := list "agent-worker" "agent-mailbox" }}
+{{- range $name := list "agent-runner" "agent-mailbox" }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ $name }}-image
 data:
   image: {{ include "agent.image" (list $ $name) }}
@@ -442,6 +437,7 @@ data:
 apiVersion: codemowers.cloud/v1
 kind: OIDCClient
 metadata:
+  namespace: {{ $.Release.Namespace }}
   name: {{ .Release.Name }}-mcp
 spec:
   displayName: Agent MCP for local coding clients

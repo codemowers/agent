@@ -44,7 +44,7 @@ func TestPollSeedsThenWakesBindingsOnce(t *testing.T) {
 	wakeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		json.NewDecoder(r.Body).Decode(&body)
-		body["path"], body["key"], body["auth"] = r.URL.Path, r.Header.Get("Idempotency-Key"), r.Header.Get("Authorization")
+		body["path"], body["auth"] = r.URL.Path, r.Header.Get("Authorization")
 		wakes = append(wakes, body)
 		w.WriteHeader(wakeStatus)
 	}))
@@ -81,25 +81,21 @@ func TestPollSeedsThenWakesBindingsOnce(t *testing.T) {
 		t.Fatalf("first poll should only seed: wakes=%v status=%+v", wakes, seeded.Status)
 	}
 	items = `<item><title>Week &lt;b&gt;42&lt;/b&gt;</title><link>https://example.test/42</link><guid>w42</guid></item>` + items
-	if failed := poll(); len(wakes) != 1 || len(failed.Status.Items) != 1 || failed.Status.Conditions[0].Status != metav1.ConditionFalse {
+	if failed := poll(); len(wakes) != 1 || len(failed.Status.Items) != 2 || failed.Status.PendingWakeAt == nil || failed.Status.Conditions[0].Status != metav1.ConditionFalse {
 		t.Fatalf("failed wake must keep the cursor: wakes=%v status=%+v", wakes, failed.Status)
 	}
 	wakeStatus = http.StatusAccepted
 	if woken := poll(); len(wakes) != 2 || len(woken.Status.Items) != 2 || woken.Status.ETag != `"v2"` {
 		t.Fatalf("retry should wake and advance: wakes=%v status=%+v", wakes, woken.Status)
 	}
-	if text := wakes[1]["text"]; !strings.HasPrefix(text, "LWKD & more: 1 new item, first seen ") || !strings.HasSuffix(text, "\nWeek 42 — https://example.test/42") {
-		t.Fatalf("wake text = %q", text)
-	}
-	want := map[string]string{"url": "https://example.test/42",
-		"path": "/internal/v1/namespaces/agents/tasks/platform-watch/wake", "auth": "Bearer wake-token"}
+	want := map[string]string{"key": feedServer.URL, "path": "/internal/v1/namespaces/agents/tasks/platform-watch/wake", "auth": "Bearer wake-token"}
 	for k, v := range want {
 		if wakes[1][k] != v {
 			t.Fatalf("wake %s = %q, want %q", k, wakes[1][k], v)
 		}
 	}
-	if wakes[0]["key"] != wakes[1]["key"] || !strings.HasPrefix(wakes[1]["key"], "feed-") {
-		t.Fatalf("retried wake must reuse its key: %q %q", wakes[0]["key"], wakes[1]["key"])
+	if wakes[1]["at"] == "" || wakes[1]["text"] != "" || wakes[1]["url"] != "" {
+		t.Fatalf("wake must contain only key and time: %v", wakes[1])
 	}
 	if unchanged := poll(); len(wakes) != 2 || unchanged.Status.Conditions[0].Status != metav1.ConditionTrue {
 		t.Fatalf("304 must not wake: wakes=%v", wakes)

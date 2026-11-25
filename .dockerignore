@@ -1,17 +1,17 @@
-.git
-node_modules
-public
-skaffold.env
-mcp.json
-identity.env
-mail.env
-.env
-*.log
-coverage
-test
-chart
-*.md
-artifacts.json
-*.swp
-*.swo
-*~
+# The images need only these sources; everything else, including local Go
+# caches and scratch directories, stays out of the Kaniko build context.
+*
+!package.json
+!package-lock.json
+!runner/checksums.sha256
+!operator/
+!mailbox/
+
+# Local caches, binaries and editor files inside the allowed trees.
+**/.local-go-cache
+**/.local-go-tmp
+**/node_modules
+operator/webhook/webhook
+**/*.swp
+**/*.swo
+**/*~

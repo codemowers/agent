@@ -4,8 +4,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"strings"
 
@@ -25,42 +23,7 @@ import (
 	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
 	"github.com/codemowers/agent/operator/internal/api"
 	"github.com/codemowers/agent/operator/internal/controller"
-	"github.com/codemowers/agent/operator/internal/rabbitmq"
 )
-
-func envOrDefault(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
-}
-
-func buildAMQPURL() string {
-	if u := os.Getenv("AMQP_URL"); u != "" {
-		return u
-	}
-	host := os.Getenv("AMQP_HOST")
-	if host == "" {
-		return ""
-	}
-	port := envOrDefault("AMQP_PORT", "5672")
-	user := envOrDefault("AMQP_USERNAME", "guest")
-	pass := envOrDefault("AMQP_PASSWORD", "guest")
-	vhost := envOrDefault("AMQP_VHOST", "/")
-	return fmt.Sprintf("amqp://%s@%s/%s", url.UserPassword(user, pass),
-		net.JoinHostPort(host, port), url.PathEscape(vhost))
-}
-
-// workerAMQPURL drops the operator's broker credentials. Workers and Mailbox
-// Pods log in with their projected ServiceAccount token instead.
-func workerAMQPURL(amqpURL string) string {
-	parsed, err := url.Parse(amqpURL)
-	if err != nil {
-		return ""
-	}
-	parsed.User = nil
-	return parsed.String()
-}
 
 var scheme = runtime.NewScheme()
 
@@ -140,16 +103,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// RabbitMQ is optional. When configured, per-task queues carry objectives and
-	// follow-up prompts; the credential-free AMQP_URL and TASK_QUEUE are
-	// injected into every worker pod.
-	var amqpMgr *rabbitmq.Manager
-	amqpURL := buildAMQPURL()
-	if amqpURL != "" {
-		amqpMgr = rabbitmq.New(amqpURL)
-		ctrl.Log.Info("RabbitMQ configured")
-	}
-
 	serverVersion, err := discovery.NewDiscoveryClientForConfigOrDie(mgr.GetConfig()).ServerVersion()
 	if err != nil {
 		ctrl.Log.Error(err, "read API server version")
@@ -167,11 +120,10 @@ func main() {
 		}
 	}
 	if err := (&controller.TaskReconciler{
+		APIReader:        mgr.GetAPIReader(),
 		Client:           mgr.GetClient(),
 		Scheme:           mgr.GetScheme(),
-		AMQP:             amqpMgr,
-		AMQPURL:          workerAMQPURL(amqpURL),
-		WorkerImage:      os.Getenv("AGENT_WORKER_IMAGE"),
+		WorkerImage:      os.Getenv("AGENT_RUNNER_IMAGE"),
 		ImagePullSecrets: pullSecrets,
 		KubectlTag:       kubectlTag,
 		// Only the Pod's metadata.namespace fieldRef supplies this.
@@ -182,29 +134,14 @@ func main() {
 	}
 	if err := (&controller.MailboxReconciler{
 		Client: mgr.GetClient(), Scheme: mgr.GetScheme(),
-		Image: os.Getenv("AGENT_MAILBOX_IMAGE"), AMQPURL: workerAMQPURL(amqpURL),
+		Image: os.Getenv("AGENT_MAILBOX_IMAGE"), IntakeURL: agentsv1alpha1.OperatorIntakeURL(os.Getenv("POD_NAMESPACE")),
 		ImagePullSecrets: pullSecrets,
 	}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up Mailbox controller")
 		os.Exit(1)
 	}
 
-	// The consumer routes broker events on the leader; any replica can record
-	// wake requests through it.
-	consumer := &controller.EventConsumer{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		AMQPURL:   amqpURL,
-		Queue:     envOrDefault("AMQP_QUEUE", "agent.intake"),
-		Exchange:  envOrDefault("AMQP_EXCHANGE", "agent.intake"),
-		// The webhook receiver publishes as its ServiceAccount; RabbitMQ
-		// verifies the user_id it stamps on each event.
-		WebhookPublisher: os.Getenv("AGENT_WEBHOOK_PUBLISHER"),
-	}
-
-	if amqpMgr != nil {
-		consumer.AMQP = amqpMgr
-	}
+	intake := &controller.Intake{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}
 
 	events := api.NewEvents(mgr.GetCache())
 	if err := mgr.Add(events); err != nil {
@@ -215,13 +152,14 @@ func main() {
 		Client:                 mgr.GetClient(),
 		APIReader:              mgr.GetAPIReader(),
 		Events:                 events,
-		AMQP:                   amqpMgr,
 		Addr:                   apiAddr,
 		MCPAddr:                mcpAddr,
 		WakeAddr:               wakeAddr,
 		HarnessNamespace:       os.Getenv("POD_NAMESPACE"),
 		PodIP:                  os.Getenv("POD_IP"),
-		Waker:                  consumer,
+		Intake:                 intake,
+		HistoryURL:             os.Getenv("HISTORY_LOKI_URL"),
+		HistoryTenant:          os.Getenv("HISTORY_LOKI_TENANT"),
 		AccessReviews:          clientset,
 		Verifier:               verifier,
 		Reviewer:               api.NewSubjectAccessReviewer(clientset),
@@ -242,13 +180,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	if amqpURL != "" {
-		if err := mgr.Add(consumer); err != nil {
-			ctrl.Log.Error(err, "unable to add event consumer")
-			os.Exit(1)
-		}
-	}
-
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		ctrl.Log.Error(err, "unable to set up health check")
 		os.Exit(1)
@@ -258,7 +189,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctrl.Log.Info("starting manager", "workerPodVersion", controller.WorkerPodVersion)
+	ctrl.Log.Info("starting manager")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		ctrl.Log.Error(err, "problem running manager")
 		os.Exit(1)

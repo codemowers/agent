@@ -6,10 +6,8 @@ metadata:
   annotations:
     kubernetes.io/description: "Developer agent — full toolchain, Kube RBAC, topic branches"
 spec:
-  # Only these dashboard users may read and prompt this Agent's Tasks.
-  access:
-    users: [laurivosandi]
-  idleSeconds: 3600
+  title: Mat
+  # Dashboard access follows Kubernetes RBAC on this Agent.
   resources:
     requests:
       cpu: 100m
@@ -74,10 +72,20 @@ spec:
   # AGENT_MODEL_API_KEY for the model, GH_TOKEN and GITEA_TOKEN for the forges.
   credentialSecretRef:
     name: matmlazi-credentials
+  # Tasks choose a model through the configured providers in the dashboard.
+  modelProviders:
+    - name: litellm
+      baseURL: http://litellm.llm.svc.cluster.local:4000
+    - name: anthropic
+      credentialKeyRef: ANTHROPIC_API_KEY
+      # US dollars per million tokens, for the dashboard's cost estimates.
+      pricing:
+        - {model: claude-opus-5-5, input: "4", output: "20", cacheRead: "0.2", cacheWrite: "5"}
+        - {model: claude-sonnet-5-5, input: "2", output: "10", cacheRead: "0.1", cacheWrite: "2.5"}
+        - {model: claude-haiku-5-5, input: "0.1", output: "0.5", cacheRead: "0.01", cacheWrite: "0.125"}
   model:
-    backend: opencode
+    provider: litellm
     name: gemma-4-26B-A4B-it-UD-Q6_K.gguf
-    baseURL: http://llama-gemma-4-26b-q6.llm.svc.cluster.local:8080/v1
   gitProviders:
     - type: github
       serverURL: https://github.com

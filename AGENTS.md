@@ -1,1101 +1,469 @@
 # codemowers/agent: GitOps agent harness
 
-This file is the consolidated implementation contract and repository guidance.
-Keep it updated when behavior or architecture changes. README.md covers user
-setup and operation.
+This is the implementation contract. Keep it current when behavior or architecture
+changes; README.md covers setup and operation.
 
-The project goal is a GitOps-centric, Kubernetes-native agent harness that is
-reasonably safe to use out of the box through confinement, scoped credentials,
-authenticated inputs and human review. Kubernetes is the execution/deployment
-target; Docker/Compose runtime deployments are outside scope. Skaffold builds
-this repository's harness images in cluster Kaniko Pods. Workers build
-application images in separate Kaniko Pods through Skaffold.
+The harness is Kubernetes-native. Its safety boundaries are confinement, scoped
+credentials, authenticated inputs and human review. Docker/Compose runtime
+deployments are outside scope. Skaffold builds the harness images in cluster
+Kaniko Pods; workers build application images through the harness build
+service, which invokes Skaffold's cluster Kaniko workflow in a shared builds
+namespace. Namespace administrators provision it separately; the harness chart
+does not own its lifecycle.
 
-In the segmentation example in `docs/security-model.md`, customer support has the greatest external
-prompt-injection exposure, developer has the greatest supply-chain and
-privilege-escalation exposure, and kube admin has the greatest sensitive-data
-disclosure risk due to cluster-wide access. Developer builds with Kaniko and
-deploys development workloads only in namespaces its RBAC grants; operational
-reads are scoped by the same RBAC. Platform admission must enforce user namespace isolation
-(`hostUsers: false`) or a supported Kata runtime for those Pods and reject host
-access/confinement bypasses. Kata and local models do not remove API privileges
-or prevent abuse of credentials and data available to an agent.
+## Repository conventions
 
-## Working in this repository
-
-- Backward compatibility is not a goal at this stage. Make breaking changes
-  directly; do not add migration paths or existing-installation instructions.
+- Make breaking changes directly; do not add migration or compatibility paths.
 - Use single quotes for JavaScript strings and template literals for interpolation.
-  Quotes embedded in JSON, selectors and CLI configuration are data.
-- Build this harness with Skaffold's cluster Kaniko builder and the configured
-  Zot repository, or with the `local` profile, which builds with the local
-  Docker daemon and pushes with the workstation's registry login. Worker
-  application builds use the separate sandbox workflow below.
-- Keep tooling and dependency Docker stages independent of source/frontend stages.
-  Pin dependencies and coding CLIs; production images receive pruned dependencies.
-  Exclude credentials, local configuration, generated output and editor files from
-  Git and image build context; the generated API output below is the exception.
-- The Go types in `operator/api/v1alpha1` are the source of truth for the
-  `codemowers.ai` API. `chart/crds/` and `zz_generated.deepcopy.go` are
-  generated from them by `go generate ./api/...` in `operator/`, which runs the
-  pinned controller-gen. Never edit either by hand: express validation,
-  defaults, enums, CEL rules, scope, subresources and printer columns as
-  kubebuilder markers on the types, regenerate and commit the result. CI fails
-  when the committed output differs from what the types generate. Each bound
-  must match the limit the code enforces; a schema tighter than the code
-  rejects the operator's own status writes.
-- Keep CSS organized by component, shared defaults and one block per responsive
-  breakpoint. Remove superseded rules and unused selectors. Preserve desktop,
-  mobile drawer, composer, dialog and read-only layouts.
-- Bump the Go `WorkerPodVersion` with any change to the runner image, worker
-  code or operator/worker contract, so active worker Pods are replaced on the
-  next operator rollout instead of running the old image until idle shutdown.
-- Run focused verification appropriate to the change. Do not add redundant tests
-  or repeat broad checks after relevant checks pass without a new concern.
-- Product drafts describe requirements, application design and acceptance criteria.
-  Platform recipes and cluster findings belong in live MCP guidance and shared
-  worker instructions. Preserve product-specific ownership, storage and recovery
-  requirements when trimming drafts. Every product draft declares separate Test,
-  Build and Deploy controls in agentControls front matter, with explicit off-state
-  behavior; do not combine image builds and deployments into one control.
-- Do not reintroduce obsolete namespace, secret, provider or UI compatibility
-  paths. Preserve existing PVCs and their contents during cleanup.
+  JSON, selectors and CLI configuration are data.
+- Keep dependency/toolchain Docker stages independent of application source stages.
+  Pin dependencies and tools; prune Node production dependencies. Keep credentials,
+  local configuration, editor files and generated build output out of Git and image
+  contexts. Generated CRDs and DeepCopy methods are the exception.
+- `operator/api/v1alpha1` is the API source of truth. Express schemas, validation,
+  defaults, bounds, CEL, scope, subresources and printer columns as kubebuilder
+  markers. Run `go generate ./api/...` from `operator/`; never edit `chart/crds/`
+  or `zz_generated.deepcopy.go` by hand. Every bound must admit the operator's
+  own status writes. CI checks generated output.
+- Keep CSS organized by component and one block per responsive breakpoint. Remove
+  superseded rules. Preserve desktop, mobile drawer, composer and read-only layouts.
+- Run focused verification, then the relevant integration checks. Do not add tests
+  that merely repeat implementation details or rerun broad checks without a new
+  change or unresolved concern.
+- Preserve existing PVCs and their contents during cleanup. No automation receives
+  RBAC to create or edit Agents. Namespace administrators select their specs,
+  credential Secret and ServiceAccount; those choices are trusted configuration.
+- Product drafts describe the application, requirements and acceptance criteria.
+  Platform recipes belong in live MCP guidance and worker rules. Preserve each
+  product's ownership, storage and recovery requirements. Drafts may tell the
+  worker to respect Test, Build and Deploy controls; `Task.spec.controls` lists
+  the controls that are on, the dashboard toggles them, and `get_task` (own Task
+  when unnamed) returns the current list.
 
-### Infrastructure discovery and diagnostics
+## Infrastructure discovery
 
-Use Codemowers MCP for global engineering guidance and the target cluster's
-Driftmower MCP for capabilities, inventory, admission, schemas, access, logs and
-metrics. Use the configured Codemowers advisory connection and the Driftmower
-connection whose `get_cluster_identity` matches the configured target cluster. Deployment-specific
-MCP URLs belong in the separately provisioned ConfigMap, not repository configuration.
+Use the configured Codemowers MCP for global engineering guidance and the target
+cluster's Driftmower MCP for identity, capabilities, inventory, admission, schemas,
+access, logs and metrics. First read the Codemowers index, then applicable sections.
+Before infrastructure recommendations or actions, including container smoke tests,
+read deploying/discovery and deploying/general and query cluster identity,
+provisioning capabilities and namespace readiness. Verify the MCP cluster's API
+URL against the explicit kubeconfig context. Deployment-specific MCP URLs belong
+in the separately provisioned ConfigMap, not repository configuration.
 
-The generic Driftmower alias can point to a different cluster. If native tools
-are absent, use the authenticated MCP transport with its scoped ServiceAccount
-flow. Read `structuredContent` and warnings; workload text can be only a summary.
-Use scoped inventory and exact Pod/container names for bounded log queries.
-Reuse relevant discovery within a turn rather than repeatedly scanning everything.
+The generic Driftmower alias may point elsewhere. When native tools are absent,
+use the authenticated MCP transport with its scoped ServiceAccount flow. Inspect
+`structuredContent` and warnings; text may be only a summary. Before drafting
+platform manifests inspect relevant CRD schemas, policies and bindings, and exact
+operation access. A schema does not establish write permission. Discover hostname
+conventions from policy; do not guess suffixes from existing Ingresses.
 
-Before infrastructure recommendations or actions, including container smoke-test
-advice, read relevant Codemowers advisory sections and query Driftmower cluster
-identity, provisioning capabilities and namespace readiness. For platform manifests,
-read applicable admission policies/bindings, CRD schemas and exact operation access.
-Schema discovery does not establish write permission. Short-hostname conventions
-must come from policy discovery, not guessed domain suffixes or existing Ingresses.
+Use bounded `query_logs` calls with exact Pod/container names before `kubectl logs`.
+An empty query is not proof of success or missing Kubernetes logs. A bounded
+kubectl fallback needs an unavailable capability or an evidenced missing/denied
+result; state the reason. Never exec into Pods for diagnostics. Do not expand RBAC
+to silence warnings. Use kubectl/Skaffold to apply and wait when MCP lacks a matching
+operation. Reuse discovery within a turn instead of repeatedly scanning everything.
+Failed or unclear infrastructure is a blocker: report the exact error and stop.
+Do not switch builders, registries, namespaces, privileges or mounts to work around
+it. Never change repository visibility or publish to a personal registry to get a
+build through. Forward credentials only to their configured, verified service.
 
-Use Driftmower `query_logs` before `kubectl logs`. Empty Loki results do not prove
-success or absence of Kubernetes logs. Check scope/time/source; use a bounded
-kubectl fallback only for a missing/unavailable capability or an evidenced missing
-result, explaining the concrete reason. Apply manifests and wait for rollouts
-through kubectl/Skaffold when MCP has no matching operation. Never exec into Pods
-for diagnostics. Do not expand RBAC to silence inventory warnings.
+## Runtime
 
-## Current architecture and deployment
+All Go programs share the `operator` module. There are three images:
 
-The Go operator runs the OIDC SPA, Task API, execution-bound Agent MCP,
-RabbitMQ routing and worker orchestration. A Go webhook service authenticates
-receivers, and a Node.js Mailbox Pod owns IMAP/SMTP. Claude, Codex and
-OpenCode run in separate coding worker Pods; the operator does not run a coding CLI or delegate
-routing authority to an LLM.
-
-| Component | Responsibility |
+| Image | Contents |
 | --- | --- |
-| `agent-operator` | Go Task API, reconciliation, status, routing and Agent MCP |
-| `agent-operator-webhook` | Signed and restricted internal event intake |
-| `agent-mailbox` | Namespaced IMAP/SMTP Pod with protocol-scoped Secret projections and its own MCP |
-| `agent-feeds` | Optional public feed crawler that wakes bound Tasks through the operator |
-| `codemowers/agent` | Ubuntu coding runner, native CLIs, workspace/session adapter and project tools |
-| Task PVC | Git checkout, edits, artifacts, caches, progress notes and native CLI session files |
-| Existing platform | Namespace ordering, tenancy, quotas, isolation, workload admission, storage and registry |
+| `agent` | Scratch image with operator, webhook, feeds, device bridge, worker and builder binaries |
+| `agent-runner` | Ubuntu toolchain plus the Go worker and build service |
+| `agent-mailbox` | Node IMAP, SMTP, archive/list services and Mailbox MCP |
 
-The operator has namespaced Agent and Task CRDs, RabbitMQ event
-routing, and worker Pods derived from `Agent.spec.template` as a Kubernetes
-`PodTemplateSpec` plus StatefulSet-shaped `volumeClaimTemplates`.
-Namespace administrators, who are humans, define and update Agent specs. No
-automation receives RBAC to create or mutate Agents. The operator reads Agents
-and updates `Agent.status`; its only spec write is `Agent.spec.suspend` for a
-dashboard user holding the `suspend` verb, and the chart's `agent-suspend`
-ValidatingAdmissionPolicy rejects any other Agent change by the operator. Namespace administrators may also declare
-Tasks with immutable `Task.spec.agentRef` naming a same-namespace Agent; the
-operator adds their Agent ownerReference and routing label before creating a
-worker or PVC. The operator creates event/UI Tasks and owns derived Task metadata
-and status. Workers cannot write Agent or Task Kubernetes resources. Workers
-report execution results through the configured transport, and the operator
-records validated observations in `Task.status`. A namespace administrator's
-ability to edit Agent references and therefore select a credential Secret is
-part of this trust boundary.
-Each Agent names its credential Secret in `spec.credentialSecretRef`, and the
-worker container, and no other container, receives every key of it as an
-environment variable through `envFrom`. Keys are fixed by convention: the
-model key is `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `AGENT_MODEL_API_KEY`;
-a GitHub provider reads `GH_TOKEN` for github.com and `*.ghe.com` and
-`GH_ENTERPRISE_TOKEN` for other hosts, a Gitea provider `GITEA_TOKEN`; a
-credentialed MCP server reads `MCP_<NAME>_TOKEN`. Any other key, such as one
-for the worker's own tools, arrives under its name. A `credentialKeyRef`
-selects another key of the same Secret, never another Secret, so admission
-checks one Secret name per Agent; the CRD requires distinct Git provider
-keys. The operator also references the model and Git provider keys
-explicitly, because `envFrom` skips missing keys: a missing key keeps the
-worker Pod from starting instead of letting a tool fall back to another
-token. Operator-set variables replace same-named template variables.
-`AGENT_GIT_PROVIDERS` lists the providers with their key names. The worker
-writes gh's `hosts.yml`, tea's `config.yml` and one Git credential helper per
-provider into a memory-backed volume at `AGENT_CREDENTIAL_DIR`, so no token
-reaches the workspace. gh's `GH_TOKEN` and `GH_ENTERPRISE_TOKEN` and tea's
-`GITEA_INSTANCE_URL` apply to every host of their kind, so the operator sets
-`GH_HOST` and `GITEA_INSTANCE_URL` only for a single such provider reading
-its default key, and with several hosts of a kind the worker removes that
-kind's variables from the CLI environment; tea also sends `GH_TOKEN` to
-`GITEA_INSTANCE_URL` when `GITEA_TOKEN` is empty. A Task with a matching
-external repository reference also receives its provider's key as
-`AGENT_FORGE_TOKEN` for checkout.
-Agent names are lowercase letters and digits, so the `<name>-` prefix of one
-Agent never matches another Agent's resources. The operator may get the explicitly named
-credential Secrets granted by `examples/operator-credentials.yaml` in `agents`,
-or those listed in the chart's `operator.credentialSecretNames`,
-for forge probes, forge assignment checks and model discovery; Agents with
-other Secrets run without them. Neither the operator nor the webhook receiver
-has Secret list/watch.
-Webhook endpoints are receivers. A namespaced WebhookReceiver serves
-`/hooks/<namespace>/<name>` to WebhookBindings of its namespace; a
-cluster-scoped ClusterWebhookReceiver serves `/hooks/<name>` and fans each
-event out to bindings of any namespace, so one GitHub or Gitea hook per org
-can feed hundreds of Agents. A receiver names its WebhookProtocol, `match`
-values for its CEL (such as `serverURL`, which separates github.com from GHE)
-and its senders: an HMAC `secretKeyRef` (in the receiver's namespace, or a
-named namespace for a cluster receiver), `serviceAccounts` with an `audience`
-for in-cluster senders such as Alertmanager, or an `ed25519PublicKey`. One
-must pass. `cidrs` and `githubMeta` (GitHub's hooks address ranges, cached
-hourly and kept up to a day when GitHub is unreachable) additionally restrict
-client addresses, taken from Traefik's `X-Forwarded-For` only when the peer is
-in `webhook.trustedProxies`. Bindings hold no key: they name the receiver, the
-Agent, routing and `keyPrefixes`, required for cluster receivers, which select
-a hierarchy of events by canonical key such as `https://github.com/codemowers`
-or `https://github.com/codemowers/agent`. Events without an issue carry the
-repository URL as their key. The webhook service needs Secret `get` because
-receivers name their Secret; cluster admission decides who may reference a
-ClusterWebhookReceiver. TokenReview results are
-cached by token hash for up to five minutes, never past token expiry, after
-screening the unverified audience and expiry. Protocols, receivers, bindings
-and signing keys are reused for ten seconds and, while the API server is unavailable, for
-up to ten minutes; an object the API server reports missing is dropped at
-once. An unavailable API server otherwise yields 503, which senders retry.
-The receiver has no unsigned
-or internal listener; in-cluster DNS and network position are not
-authentication. Keep sender namespace, Pod selectors and Alertmanager routing
-out of Helm values; the sender-side egress policy is an example manifest. Sender verification is separate from the
-RabbitMQ publisher identity described below.
-Agent and Task CRDs use `codemowers.ai/v1alpha1` directly, with resource names
-`agents.codemowers.ai` and `tasks.codemowers.ai`. The chart ships the CRDs in
-`chart/crds/`, which Helm installs once and never upgrades; apply them with
-`kubectl apply --server-side` before upgrades, as the Agent CRD is too large
-for client-side apply.
-This checkout deploys the Go operator as `agent-operator` and the webhook
-receiver as `agent-operator-webhook` in the existing
-`codemowers-agent-system` namespace. An Agent and its workers may live in the
-harness namespace or another namespace. The operator learns the harness
-namespace from its Pod's `metadata.namespace` fieldRef and points workers at the
-harness `agent_operator` and `devices` Services; Mailboxes run in the Agent's
-namespace. Harness NetworkPolicies admit worker Pods from any namespace, and
-Agent namespaces get no NetworkPolicies for now. Where a worker may deploy is
-RBAC alone: it can hold grants in several workload namespaces and discovers
-them through the Driftmower MCP. Here all Agents share the `agents`
-namespace and `matmlazi` deploys into `demo`, `vt` and `planner` through the same
-platform-owned `developer` ClusterRole used by human developers such as
-`asterate`, bound separately in each project namespace. Developer grants
-include project Secrets and workload exec/port-forward, but no RBAC management;
-workers receive no developer grant in `agents`. Placing workers in a namespace other
-than their Agent's, so that a hosted tenant's worker memory counts against a
-quota outside its sandbox, is not implemented yet. Their hosts are `dashboard` and `webhook`. The chart owns
-the `agent-events` RabbitmqCluster (`rabbitmq.name`) and its intake topology;
-the intake Queue uses `deletionPolicy: retain` so queued events survive its
-removal. The operator retries an event in place, waiting out API server and
-broker outages; after six other failures it rejects the event, which a Policy
-dead-letters to the retained `agent.intake.dead` queue so the shared intake
-queue keeps flowing. Controllers and the event consumer run only on the holder
-of the `agent-operator.codemowers.ai` Lease; the API and Agent MCP serve on
-every replica, though streamed turn text reaches only browsers connected to the
-replica the worker calls. A Task records its queue in `Task.status.queue`
-under the `codemowers.ai/task-queue` finalizer, which deletes the queue
-with the Task even after its Agent is gone.
-The Device bridge is a separate Go Deployment and image named `agent-devices`.
-The chart enables the webhook receiver by default and the Device bridge only
-with `deviceBridge.enabled=true`; `webhook.enabled=false` omits the receiver.
-A disabled component has no workloads or related routing. When the bridge is
-disabled, workers receive neither its MCP endpoint nor its projected token.
-The existing operator Ingress routes `/devices/` to its Service, while workers
-call its `/mcp` endpoint in the harness namespace. A namespaced Device CR
-references one key in a Secret in its namespace. The bridge reads Devices and
-only Secrets with names allowed by `deviceBridge.secretNames` in chart RBAC.
-The example Hifiberry uses its own `agent-device-hifiberry` Secret. A worker sees each
-Device on which it holds a verb, named bare in its own namespace and as
-`namespace/name` elsewhere. The bridge owns device-agent
-WebSockets and updates Device connection status. With the bridge enabled, the
-chart advertises it as the `devices` ClusterMCPServer that every
-ServiceAccount may use, so workers get a projected token for its Service's
-audience, never a Device key; Device RBAC alone decides access.
-Pat's separate unprivileged ServiceAccount has no RBAC and its default API
-token mount is disabled, so its device calls are denied.
-The bridge authenticates TokenReview and checks SubjectAccessReview on the exact
-Device before each command, for the custom verb `exec` (`device_shell`), `read`
-(`device_file_read`) or `write` (`device_file_write`); several worker
-ServiceAccounts may hold those grants. Standard verbs such as `get` grant
-nothing, so broad read-only roles never reach a Device. `write` can usually be
-turned into code execution by overwriting scripts or service files, so grant it
-only where `exec` would also be acceptable. Device deletion or key rotation closes the connection.
-The operator sets the `worker` container image from the `agent-worker-image`
-ConfigMap, overriding stale `image` values in Agent CRs. Signed forge events create
-Tasks only after checking the configured account and current assignment.
-Operator worker Pods are named `<prefix><Task prefix>-<incarnation ID>` and
-Task PVCs `<prefix><volume>-<Task UID prefix>`, where the prefix is
-`Agent.spec.resourcePrefix` or, when unset, `<Agent name>-`. The prefix is shortened as needed
-to fit Kubernetes Pod name limits. Existing PVCs keep the names recorded in
-`Task.status.workspacePVCs`.
-`Agent.spec.idleSeconds` (default 3600, range 0–86400) is copied into
-`Task.spec.idleSeconds` on creation, including directly created Tasks. Task
-idle changes are sent to the resident worker over RabbitMQ. Worker container
-requests and limits from `Agent.spec.resources` are also copied into new Tasks
-as `Task.spec.resources`; Task edits replace the Pod, while Agent edits affect
-new Tasks. A same-backend Task model ID change is sent over RabbitMQ and starts
-a new native session epoch; backend or credential changes replace the Pod.
-The worker prompt is short and ends with the request. The worker's standing
-rules (identity, `Agent.spec.instructions`, scope, branch, build and prefix
-rules) lead the first prompt of each native session and the next prompt after
-they change; a new session also gets the Task's previous summary and current
-objective. Nothing is written into the repository, so a checkout's own
-`AGENTS.md` is untouched. Instructions are part of the worker configuration
-hash, so edits replace a running worker between turns.
-`Task.spec.objective` reaches a new Task through its queued objective message.
-Each worker Pod also receives the current objective, and runtime configuration
-messages carry later edits, which the next prompt states. Task titles are
-short display names in `Task.spec.title`. The objective prompt asks the worker
-to set its own title through the execution-bound Agent MCP; only the operator
-writes the Task spec. The Task metadata name remains the stable ID, and the UI
-updates on Task watch events.
-`AGENT_CONTEXT_TOKENS` in the Agent's Pod template caps a native session's
-context (default 64k tokens for OpenCode, 200k otherwise): Claude gets
-`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, Codex `model_auto_compact_token_limit` and
-OpenCode the model's `limit.context`, so long-lived Tasks compact instead of
-rereading an ever-growing history every turn.
-Harness services and the example Agent workers run as UID/GID 1000:1000,
-with non-root execution, privilege escalation disabled and all Linux capabilities
-dropped. They use the native runtime, without Kata. Worker Pods additionally
-retain `hostUsers: false`; this does not select a Kata runtime.
-The Go `WorkerPodVersion` is stamped on each worker Pod and included
-in its configuration hash. A configuration or attachment change replaces a
-worker only between turns, never during one. Bumping it replaces all active worker Pods as the
-Task informer reconciles existing Tasks on operator startup. The replacement
-inherits the last result time for its idle deadline. Pod start, stop and
-terminal exit entries include actual Pod names in
-bounded Task conversation history. A clean exit reads "exited" and adds no
-line after an operator stop; a failed exit gives its reason, such as
-OOMKilled, and exit code, and failed Pods remain for diagnosis.
-The internal Agent MCP request body is bounded to 1 MiB so turn-start reports
-fit the supported 1,000 input IDs of up to 160 bytes each, including JSON
-escaping.
-Before starting each model turn, the worker collects the broker queue snapshot,
-including any redelivered interrupted input, and presents all pending instructions
-together in delivery order. Later steering takes precedence over conflicting older
-instructions. Inputs stay unacknowledged until their combined turn has a durable
-receipt; replacements skip completed inputs and include newly queued steering.
-Messages arriving during a turn remain queued for the next turn.
-Native CLI prompts are written to private execution files and supplied through
-stdin, so a combined queue snapshot cannot exceed OS argument-size limits.
-The worker starts the idle clock
-after a successful CLI turn, continues reading its RabbitMQ queue until that
-deadline, and exits when the queue stays empty. Zero means immediate exit.
-The operator Task API exposes a bounded chat display from
-`Task.status.conversation` and the latest worker response from
-`Task.status.progress.summary`. The UI retrieves conversation through an
-authorized Task detail endpoint and updates it on Kubernetes watch events.
-The worker reports turn start and result through the operator's Agent MCP on
-internal port 8083. The operator verifies a rotating audience-bound Pod token,
-live Pod UID and current Task/Agent ownership. Result writes update only the
-owning Task's status, including the backend, the model ID the CLI reports
-using (its default when none is configured: Claude stream events, Codex's
-session file, OpenCode's configured model), turn duration
-and available input, output and cache token counts on its conversation bubble;
-there is no live worker log polling. During a turn the worker sends the main
-agent's text so far, bounded to its last 8000 bytes, through `report_turn_progress`,
-with the backend and model from the turn's start, so the live bubble names
-them before a slow model's first words;
-the operator forwards it only to authorized open event streams as a live agent
-bubble and writes no status. The same call carries the main agent's last 30
-MCP calls: server, tool, running/done/failed and arguments as compact JSON of
-at most 500 characters with secret-looking keys masked. The live bubble lists
-them while the turn runs; call results are never streamed or stored. Backend-exposed thinking/reasoning text is streamed separately, bounded to 8000
-bytes, and shown in a collapsible Thinking section of the single live bubble.
-The latest turn's text, thinking and masked tool activity are checkpointed at
-most once per second in Task.status.turnProgress. Ordinary partial text also
-joins conversation and is replaced in place by the final result. Suspension
-and reload preserve this bounded transcript; tool results are never saved.
-Turn metadata renders the latest reported model context in tokens, including
-cached input, independently of cumulative turn usage. Before native token usage
-arrives, it shows the exact initial CLI prompt bytes rather than a token estimate.
-The initial prompt size is recorded at turn start and survives a browser reload;
-live context tokens use SSE and final context/prompt sizes join the turn metrics.
-The task view offers Inspect prompt while its worker runs. An authorized Task
-reader requests the exact saved CLI prompt through the Pod control queue; the
-worker streams it to that operator replica using its bound token. The prompt
-never enters CRD status or logs. The inspector shows plain text with Copy;
-native CLI history, system instructions and tool schemas are additional context.
-MCP buttons prefer `serverInfo.title`, then the formatted implementation name;
-registration-name fallbacks remove a duplicated leading release/component name.
-The turn result stores only the ordinary full response text. `AGENT_MAX_TURN_BUDGET_USD` in the Agent's Pod template
-environment caps one Claude turn through `--max-budget-usd`; an exceeded turn fails like any
-other. Claude turns run with background tasks disabled because
-a headless turn's exit would kill background subagents and lose their results. A terminal Pod's
-termination message remains a fallback summary. Native CLI credit exhaustion
-is reported as `failureReason: credits_exhausted` through the execution-bound
-result tool. The operator suspends only the owning Task, records the reason,
-and retains its workspace, queued instruction and history for manual resume
-after credits are restored. Transient rate limits and network failures do not
-trigger this suspension. The Task view links structured
-GitHub and Gitea references. Prometheus Task gauges are rebuilt from Task
-status at scrape time with namespace, phase and activity labels. Each replica
-also records `agent_operator_` histograms of the requests it serves: MCP check
-round trips and Agent MCP tool calls. The chart's PodMonitor scrapes them, and
-the operator NetworkPolicy admits Prometheus from
-`operator.prometheusNamespace`. Workers serve `/metrics` and `/readyz` on port
-9464: `agent_worker_` token counters and turn durations by backend, model and
-outcome, MCP request durations through the token bridge by server, and idle
-seconds computed at scrape time. A PodMonitor in each Agent namespace takes
-`agent` and `task` from the operator's Pod labels, so a worker cannot claim
-another Task's series. `/readyz` succeeds once the workspace and broker are
-ready; the readiness probe then moves a `starting` Task to `idle` until the
-worker reports a turn.
-`Task.spec.routingKeys` holds exact canonical resource URIs, scoped by the
-Task's namespace and Agent; webhook and mail events share them. Forge issues
-and pull requests use `https://<forge>/<owner>/<repo>/issues/<number>` with
-lowercase owner and repository; Slack threads use
-`https://slack.com/archives/<channel>/p<root ts>`; Alertmanager uses its
-external URL; mail threads use `mid:<root Message-ID>`. Canonicalization
-lowercases scheme and host and drops a trailing slash; queries, fragments and
-user info are rejected. Each WebhookProtocol lists `allowedKeyPrefixes`,
-matched at a path boundary, that bound its CEL and binding `keyCEL` keys, so an
-in-cluster sender cannot claim a forge key. A Task may claim several
-keys. Duplicate exact claims within one Agent route to the fallback Task. `Task.spec.externalReferences` supplies starting source links
-and forge checkout context; `Task.status.externalReferences` records links
-collected later. Neither decides
-event routing. The webhook
-service reads receivers, protocols and bindings, verifies each sender,
-evaluates bounded CEL once, and publishes one normalized key-bearing event per
-matching binding
-events to the `agent.intake` exchange with routing key
-`webhook.<namespace>.<binding>` and the key in header `x-key`; the Mailbox
-publishes `mail.<namespace>.<mailbox>`. CEL extracts the actor and an event
-type such as `issues.assigned`. The operator accepts only events
-whose broker-verified `user_id` is the webhook receiver's ServiceAccount and
-ignores events whose actor is the Agent's own probed forge login on the key's
-host when that snapshot was probed with the current `gitProviders`. It then
-resolves exact keys. It reads TaskPolicy only when no Task claims a key: the
-policy of the Agent with the longest matching `keyPrefix` and allowed
-`eventTypes` applies, and equally specific policies create nothing.
-`verify: forgeAssignment` checks with the Agent's credential that the issue or
-pull request is open and assigned to the Agent's account, reusing the current
-forge snapshot's login; `verify: none` creates directly but never for mail.
-Unknown keys go to the binding's fallback Task. The worker's prompt and the
-conversation bubble for an event name its source, type, actor and link before
-its text; for a forge issue or pull request they tell the worker to read it
-there and post replies there, since its participants do not see the chat. The
-event that created a Task through a TaskPolicy is its objective and does not
-also wake it. Coalescing is upstream of
-both transports and per routing key: the first event on a key wakes the Task
-at once and opens a window. Within it, an event from another binding, such as
-forge mail after its webhook, notifies of the same activity and is only
-recorded; events from the same binding get one trailing wake, which opens the
-next window, so a busy key wakes its Task at most once per window. The window
-is `Task.spec.coalesceSeconds`, copied from the creating TaskPolicy, else
-`Agent.spec.coalesceSeconds`, else 180 seconds; zero wakes on every event and
-a day suits a chatty issue reviewed daily. The operator keeps intake
-bookkeeping (delivery receipts, pending wakes and open windows) in
-`Task.status.events`, and completion in `Task.status.completion`, never in
-Task annotations. Workers hold no
-broker password: they log in to RabbitMQ with a projected ServiceAccount token
-for audience `agent-rabbitmq` and refresh it with AMQP `update-secret`. The
-broker's OAuth2 backend maps that audience to read and configure on queues
-named `<token sub>:*`, so Task queues are
-`system:serviceaccount:<namespace>:<worker ServiceAccount>:<Task>`. The
-separator is `:` because scope patterns split on `/` and Kubernetes names
-cannot contain `:`. Workers cannot publish. The webhook receiver
-and Mailbox IMAP containers log in with tokens for audience
-`agent-rabbitmq-publisher`, which may only write to the intake exchange, and
-stamp their ServiceAccount as AMQP `user_id`; RabbitMQ rejects a `user_id`
-that differs from the token subject. That verified identity replaces a shared
-event HMAC key. Only the operator uses the default broker user. The broker
-fetches the ServiceAccount issuer's JWKS from `rabbitmq.jwksURI`: the API
-server on k3s, which must allow anonymous discovery, or the public issuer on
-EKS.
-In-cluster callers wake a Task directly through the operator's wake endpoint,
-`POST /internal/v1/namespaces/<namespace>/tasks/<task>/wake` on the
-`agent-operator-wake` Service, which every replica serves and the Ingress
-never routes. The caller presents a projected ServiceAccount token for
-audience `agent-operator-wake.<harness namespace>`;
-the operator checks it with TokenReview and requires a SubjectAccessReview for
-the custom verb `wake` on that Task, which nobody holds by default. The JSON
-body carries optional `text` (4 KiB, the conversation line and prompt) and
-`url`. An `Idempotency-Key` header records repeats of the same caller and key
-once. The arrival is attributed to the caller's ServiceAccount with source
-`wake`, coalesces per caller like a binding, and is only recorded on a
-completed Task. A CronJob calling it gives a Task a schedule.
-Namespaced `Feed` resources name a public `https` RSS, Atom or JSON Feed and an
-interval (default one hour). The optional `agent-feeds` crawler
-(`feeds.enabled`), a single Recreate replica without leader election, polls
-each Feed with conditional requests through a client that reaches only public
-addresses, and keeps the validators and the 100 most recently seen items (ID,
-title, link, published time and the time it first saw them) in `Feed.status`;
-items outlive the feed's own window. A Feed's first recorded items are seeded
-silently. Each later poll that finds new items wakes the Task named by every
-same-namespace `FeedBinding` once, with the new items' titles, links and their
-first-seen time, under an idempotency key derived from them. Status advances
-only after every wake succeeded. The crawler's ServiceAccount holds `wake` on
-Tasks cluster-wide, so namespace administrators decide through FeedBindings
-which of their Tasks a Feed wakes. With the crawler enabled, the chart
-advertises it as the `feeds` ClusterMCPServer that every ServiceAccount may
-use, with a token for its Service's audience; `list_feeds` and
-`list_feed_items` (by feed, `since` a first-seen time, limit) cover the Feeds
-of the worker's own namespace, and the worker reads linked pages it finds
-relevant.
-MCP servers reach workers by advertisement and RBAC. A cluster-scoped
-`ClusterMCPServer` or a namespaced `MCPServer` names a URL and an optional
-token `audience`; its metadata name is the endpoint name. Every in-cluster
-token audience the harness checks is its Service's `<service>.<namespace>`,
-each such Service checking tokens on one port, so the wake endpoint has its
-own Service. Without `audience`, a server's audience is derived the same way
-from its in-cluster URL, and a server outside the cluster gets no token; an
-explicit audience serves servers with a contract of their own, such as
-Driftmower. Namespace administrators may set any audience: through the Agent
-Pod template they can already mint worker tokens for any audience. A server
-with `credential: true` instead gets each worker's `MCP_<NAME>_TOKEN` key of
-its Agent's credential Secret as its bearer token and no ServiceAccount
-token, for external servers such as Linear that authorize each call with
-per-user credentials; the CRD rejects it together with `audience`, and a
-worker without the key leaves only that server out.
-Like Git provider keys, the worker can read it. When it creates a worker Pod, the operator attaches every server on
-which a SubjectAccessReview grants the worker ServiceAccount the custom verb
-`use`, a namespaced server overriding a cluster one of the same name. One
-projected volume at `/var/run/agent-tokens` holds every worker token:
-`agent_operator`, `rabbitmq`, `mcp/<name>` per server with a token or
-credential and
-`mcp/mailbox-<name>` per Mailbox. Resolving attachment takes
-SubjectAccessReviews, so it has its own Pod annotation hash instead of joining
-the configuration hash. The operator rechecks a running worker's attached MCP
-servers and Mailboxes between turns and at least every minute, since RBAC
-changes trigger no reconcile, and replaces the worker when they differ. A
-failed lookup counts as no change.
-Wildcard RBAC such as cluster-admin uses every server. The servers still
-authorize each call: advertise only Kubernetes-native servers, which check
-TokenReview and SubjectAccessReview per call, credentialed servers whose
-credential is scoped to what the grantees may do, or authless servers with
-nothing sensitive (see `docs/security-model.md`).
-Public laptop MCP access uses the dashboard ingress at `/mcp/browser` and
-`/mcp/feeds`, enabled through `publicMCP` Helm values. The operator validates
-resource-bound human OIDC access tokens and checks the same custom `use` verb as
-worker attachment. It strips human credentials before proxying Browser MCP and
-binds browser session IDs to the user for one hour of inactivity; bindings are
-replica-local, so clients reconnect after replacement or replica changes. Browser
-NetworkPolicy admits the operator gateway alongside scoped worker Pods. Public
-Feeds additionally checks `list feeds` in the explicitly requested namespace and
-shares feed result construction with the worker-only transport. MCP registrations
-advertise laptop URLs through `codemowers.ai/public-url` and public OAuth client
-configuration through `codemowers.ai/client-config-url`; worker URLs remain private.
-`scripts/configure-cluster-mcp.py` discovers listable registrations, checks current
-human `use` grants, previews by default, and configures installed laptop clients
-only with `--apply`, preserving other settings and never copying Agent Secrets.
+The operator serves OIDC SPA/API, execution-bound Agent MCP and authenticated
+HTTP event intake. Controllers hold the `agent-operator.codemowers.ai` Lease;
+API/MCP/intake serve on every replica. There is no broker, resident worker,
+idle timer, CLI backend, CLI session epoch, worker version or configuration hash.
 
-Alertmanager notifications posted to Slack by a bot and human replies in that
-thread are separate arrivals. Ignore bot echoes, preserve a human reply's
-Slack source and receipt, and never merge by similar text, labels, or channel.
-Slack thread timestamps and Alertmanager fingerprints have no inherent common
-identity. A verified link must add the Slack thread key as another routing key
-on the appropriate Task; subsequent replies then reach that Task. If the link
-does not exist yet, route the reply to the Slack fallback Task so it remains
-visible. The first reply must be copied to the linked Task with its original
-source, actor, and receipt before the fallback thread is considered handled.
-Do not mark a shared fallback Task complete merely because one thread linked.
-The operator's execution-bound Agent MCP provides bounded same-Agent Task
-list/detail, create with an optional exact routing key for deduplication, and
-audited completion. A worker can report progress and set a short title only on
-its own Task. The operator performs MCP-triggered Task spec/status writes; the worker receives
-no Task write RBAC. Key claiming on an existing Task and reopening remain to
-be implemented.
-Completion must stop the owning worker, retain history/PVC for review, and not
-silently reopen on duplicate webhook delivery. The operator suspends a
-completed Task, which deletes its worker Pod at once. A webhook
-`issues.closed` or `pull_request.closed` event on a Task's first routing key
-is recorded and completes the Task without prompting the worker. Later events
-on a completed Task are recorded without waking it. A later authenticated event or
-user action may reopen according to the Task's lifecycle policy. Slack-to-alert
-linking is not implemented yet.
-The operator UI uses the dark green harness palette and a keyboard-accessible
-mobile task drawer containing the Task list and creation form.
-Within the selected Agent, the Task list sorts by the latest user, external
-(webhook or mail), or agent message, with creation as fallback. System Pod and
-probe updates do not change list order. The row shows that message time, Task
-name and phase; namespace and Agent are already selected outside the row.
-Opening a running Task requests an MCP connectivity check over a short-lived
-RabbitMQ control queue for that worker Pod. The worker checks it even during a
-CLI turn, initializes each configured MCP and lists its tools,
-then reports endpoint names and availability through the execution-bound Agent
-MCP. Workers get `agent_operator`, the advertised servers they may use and
-one `mailbox-<name>` per RBAC-authorized Mailbox. The operator accepts any sanitized report: names match
-`^[A-Za-z0-9_-]{1,64}$` without duplicates, and detail, title, instructions
-and tool names are bounded. The operator records the latest request and result in Task status and
-streams the change to the UI. Requests are coalesced for 20 seconds. A Task
-without a running worker cannot be probed by opening it. Probe messages target
-one Pod UID so replacement workers discard stale requests. Probing neither
-starts a CLI turn nor extends the worker idle deadline.
-The Task header renders MCP endpoint results as green available and red
-unavailable status dots. Buttons show the server's `serverInfo.title`, or the
-capitalized endpoint name before the first probe. The multi-line tooltip shows
-state and check time, the server's bounded `initialize` instructions and its
-tool names.
-The Device bridge's instructions list the caller's authorized Devices.
-Server names are DNS labels that cannot start with `mailbox-`.
-Selecting an MCP button toggles it in
-`Task.spec.disabledMCPs`, which the operator sends to a running worker as
-runtime configuration; the worker omits disabled endpoints from the CLI
-configuration from its next turn. `agent_operator` cannot be disabled. It
-keeps the last completed result in `Task.status.mcpProbe` with its `checkedAt`
-time and shows it washed out while a check is pending, after a failed check or
-when the worker is stopped; only a fresh result of the current worker is shown
-at full strength. The Task title remains in
-the header, while namespace, Agent, Task name and phase
-stay in the Task list instead of a duplicate subtitle.
-Transitional states animate: a working turn shows a typing bubble, a starting
-or stopping worker shows a spinner line, and the Task list dot pulses. Pending
-Send and header actions show a spinner.
-The chat composer shows a wakeup instruction as its placeholder and submits
-that instruction when Send is clicked with an empty input.
-The Task header offers Suspend/Resume, which sets `Task.spec.suspend`; the
-operator stops the worker and keeps the PVC, native session and queued
-messages. A completed Task cannot be resumed from the UI.
-The navbar offers Suspend agent/Resume agent for the active Agent, which sets
-`Agent.spec.suspend`: every Task of the Agent stops its worker and starts none,
-with phase Paused and reason AgentSuspended, while keeping its own
-`spec.suspend`, so resuming the Agent resumes only Tasks not suspended
-themselves. Events and prompts still queue, and TaskPolicies still create
-Tasks, which wait for the Agent to resume. Dashboard Tasks start unsuspended,
-`create_task` takes an optional `suspend` for the new Task, and a Task applied
-with kubectl keeps whatever `spec.suspend` it declares. Readers without
-`suspend` see only a disabled Agent suspended label.
-Unexpected worker failure or disappearance sets `Task.spec.suspend: true`; queued
-messages cannot restart it. Only explicit Resume permits execution again.
-Suspended Tasks accept web prompts into their durable queue, with the composer
-labelled Queue message and a reminder that Resume is required. Operator-initiated
-worker replacements continue through their existing RetryWorker authorization.
- Stop is shown during
-a working turn and sends a `stop` message on the worker Pod's control queue;
-the worker interrupts only a turn started before the request, reports it as
-stopped and exits; the next input starts a fresh worker on the same session. The composer offers Queue message and Interrupt and send during a turn. Interrupt
-and send queues steering before requesting Stop, with the stop timestamp captured
-before publishing so it cannot interrupt a later turn. Each action adds an attributed system line.
-The live bubble centers a spinner and Working with elapsed time from the current
-turn's server-recorded start, updated every second. Pod age is not turn duration.
-Web prompts record deliveryState queued and show a spinner with Queued until
-report_turn_start acknowledges their message IDs as delivered. While working,
-Enter and the primary Interrupt and send action deliver steering immediately by
-stopping the current turn and resuming the native session with queued inputs.
-Queue for later explicitly retains the wait-until-next-turn behavior.
-On desktop, the Task header offers a collapsible list of copyable kubectl
-commands for Task and Agent status, the full Task and worker Pods. It also
-includes a `kubectl apply -f - <<'EOF'` Task manifest template using the
-current Agent and namespace; the user fills in a Task name and objective.
-The New Task form and Task detail expose a Gitea webhook setup template for
-the selected Agent. Its named path uses the configured public webhook origin,
-and the UI gives copyable WebhookReceiver, binding and signing-key retrieval
-commands. These
-are instructions and never expose Secret values through the API. The expected
-Mittwald-generated signing key is distinct from a Gitea API token.
-The same view gives a copyable command that prints the `device-agent
---endpoint` line for each Device in the Agent's namespace, reading the key
-through its connectionSecretRef with the user's own kubectl. It follows with
-commands that download the latest `device-agent` release for the device's
-`uname -m` architecture and install a systemd unit that runs it with
-`--foreground` at boot, keeping the endpoint in a root-only EnvironmentFile.
-Task selection is encoded as `namespace` and `task` URL query parameters,
-restored after OIDC callback and kept in browser history.
-While the worker idles, a system line after the last reply counts down to idle
-shutdown from `Task.spec.idleSeconds` and `Task.status.lastResultAt`. It updates
-locally each second, labels the deadline as expected, and states that Task
-deletion is manual; other worker states appear only in the timeline.
-It records accepted UI prompts, routed webhook notices with validated source
-URLs when provided, and worker `agent_result` lines from the owned Pod's bounded logs; full native CLI
-transcripts remain private on the Task PVC. The `matmlazi-mail` Mailbox Pod
-owns the live IMAP connection and SMTP credential projection.
-External chat headers show the sender with a readable transport label, such as
-"via Gitea webhook notification" or "via mail notification". When a verified
-source URL exists, the transport label is the link. External and web chat
-messages share the same incoming bubble styling.
-The namespaced Mailbox CR has independent optional IMAP and SMTP sections.
-When a Mailbox is created, the operator reconciles one Node.js Pod with IMAP
-and/or SMTP containers. Each container receives only its protocol credential
-keys and nonsecret settings as explicit environment variables. The IMAP
-container uses IMAP IDLE, fetches headers only,
-and publishes persistent events to the RabbitMQ intake exchange as the
-`agent-mailbox` ServiceAccount; the operator accepts mail events only from
-that ServiceAccount in the Mailbox's own namespace.
-The operator advances Mailbox.status.imap.cursor after routing the event.
-The MailBinding CR binds one
-Mailbox to one Agent for metadata-only notification routing through declarative
-header matchers. RE2 named captures and bounded built-in mail metadata expand
-literal event templates, and `${name|lower}` lowercases a value; there is no
-mail CEL evaluator or provider-specific
-parser. The receiving mail server checks SPF, DKIM and DMARC during SMTP
-delivery and stamps Authentication-Results. The IMAP service exposes bounded
-RFC 5322 headers to matchers; it does not redo those checks or synthesize
-authentication verdict fields. The GitHub example matches the local receiving
-server's authserv-id and DMARC result in the stored header, and takes the
-issue URL from `References`, which GitHub's DKIM signature covers; its
-`Message-ID` and `X-GitHub-*` headers are unsigned. Ambiguous From or
-duplicate matched headers fail closed, and a template that expands to an
-invalid URI is a nonmatch. The key resolves through the same exact Task lookup
-and TaskPolicy as webhook events. Mail and webhook arrivals are both recorded
-with their own source and receipt; the coalescing window above keeps a
-notification of the same activity from waking the Task twice. Mail body text is never routing
-authority.
-For an exact Task key match, the operator appends an IMAP thread external
-reference using the root RFC Message-ID, Mailbox name and UID, and folder.
-It also records the server thread ID when IMAP exposes OBJECTID or Gmail
-threading. Namespace is implicit in the Task; the Mailbox UID prevents reuse
-after a Mailbox is recreated. This source reference does not change worker
-checkout configuration or event routing. Fallback intake Tasks do not claim
-the thread reference.
-Unmatched mail goes to a configured intake Task unless a forge-verified
-TaskPolicy creates one; headers alone never create a Task. A MailBinding alone
-decides which Agent a Mailbox wakes. Kubernetes RBAC decides mail access: when
-creating a worker Pod, the operator attaches each same-namespace Mailbox on
-which a SubjectAccessReview grants the worker ServiceAccount verb `send` or
-`read`, so several Agents can share a Mailbox. An optional
-`Mailbox.spec.agentRef` pins it to one Agent: other Agents' workers are not
-attached even when RBAC, such as cluster-admin, would allow it, and the `mcp`
-container accepts only that Agent's worker ServiceAccount. A missing Agent
-leaves the pinned Mailbox accepting no worker. Like MCP servers, attachment
-changes replace a running worker between turns. Each attached Mailbox becomes
-the worker MCP endpoint `mailbox-<name>`, served by an `mcp` container in that Mailbox's Pod behind
-the operator-owned Service `agent-mailbox-<name>`. Workers present a projected
-token for that Service's audience. The `mcp` container authenticates it
-with TokenReview, accepts only ServiceAccounts of the Mailbox's namespace and
-checks a SubjectAccessReview per call for the custom verb `send` or `read` on
-that Mailbox; grant them with ordinary Roles. Only the `mcp` container
-receives the `agent-mailbox` ServiceAccount token, which needs only
-TokenReview and SubjectAccessReview creation, and it holds no mail credential.
-It forwards authorized calls over loopback to the IMAP listing and SMTP
-containers, which listen only on 127.0.0.1. Mail search remains pending.
-`send_email` succeeds only after SMTP acceptance;
-transport errors can leave the outcome unknown and are never retried
-automatically. Mailbox.status holds the IMAP UIDVALIDITY/UID cursor, advanced
-after Task routing. Mail bodies, outbox entries and Task bindings do not belong
-in CR status. No per-message or per-delivery CRDs exist. Optional Sent-copy
-archiving preflights a unique selectable IMAP Sent folder, then appends the
-exact SMTP message bytes with `\\Seen` after SMTP acceptance. SMTP success
-and archive failure are reported separately so a retry cannot silently send a
-duplicate.
-Signed pings are acknowledged without routing; the operator records bounded
-per-Task delivery receipts. Anyone holding a receiver's secret can forge its
-deliveries, and GitHub and Gitea sign neither headers nor a timestamp, so keep
-secrets with the receiver owner. The operator UI uses its native OIDCClient owner
-Secret and bearer tokens. When an Agent sets `spec.access`, its `users` (OIDC
-`sub` claims) and `groups` alone decide who may read, create, prompt and control
-its Tasks, and an empty `access` admits nobody. Otherwise SubjectAccessReview
-for the user `<issuer>#<sub>` and its groups decides by verb on the Agent:
-`get` reads its Tasks and conversations, the custom verb `prompt` creates,
-prompts, stops and toggles MCPs of its Tasks, and the custom verb `suspend`
-suspends and resumes the Agent and its Tasks. Deleting a Task takes `delete`
-on that Task. The Agent list reports `canPrompt` and `canSuspend`, and the UI
-shows readers the timeline without composer or controls.
-Its API streams Agent and Task cache invalidations to the browser over an
-authenticated HTTP event stream. Task subscriptions are scoped to Agent names
-and checked the same way; the browser fetches changed state from
-the access-controlled API. RabbitMQ is not exposed to browsers.
-The operator removes the RoleBindings it once owned for Agent access.
-Helm has no organization source or group allowlist configuration.
-The Gitea protocol copies the original issue or pull request title and body,
-when present, into each bounded normalized event before appending comment text.
-This lets workers see the original post from a signed comment delivery even
-when a private repository cannot be fetched anonymously. A provider API token
-is still needed for live repository reads and assignment checks.
-The `laurivosandi` Gitea binding routes unmatched verified events to its
-namespaced `laurivosandi-gitea-intake` Task. Gitea ping events produce no Task
-arrival. Per-issue Task creation still requires a Gitea API token in the Agent
-and a matching TaskPolicy.
-PostgreSQL, memory checkpoint/restore,
-Agent Substrate and a new sandbox management system remain unnecessary.
+An Agent owns namespaced Tasks. Directly declared Tasks have immutable
+`spec.agentRef`; the operator establishes the matching ownerReference and label
+before creating resources. Workers cannot write Agent or Task Kubernetes resources.
+The operator's only Agent spec write is `spec.suspend`, for a dashboard caller with
+`suspend`; the chart admission policy rejects its other Agent mutations.
 
-The supported baseline is Kubernetes 1.36+ with OCI image volumes, Pod user
-namespaces, persistent storage, RabbitMQ and OIDC. The chart uses platform operators;
-other clusters must provide compatible operators or adapt those resources to
-existing services. Codemowers.cloud is an optional ready-configured environment.
-Do not add legacy tool-copying fallbacks for unsupported runtimes.
+A Task runs one worker Pod per turn, on the same workspace PVCs:
 
-Read the deployment context and namespace from the ignored local `skaffold.env`.
-This checkout uses `dashboard` for the operator UI and `webhook` for its
-receiver. Admission expands short hosts. Keep
-unrelated workloads untouched. Browser TLS terminates at Ingress;
-Ingress-to-service traffic uses HTTP for now. OIDCClient registers explicit
-short source URLs; Passmower has no Ingress discovery. Read issuer, client ID,
-internal URI, external origin, redirect URIs and allowed groups from the
-provisioned owner Secret.
+- `worker`: Go Messages API loop and local subprocess tools. PID 1 reaps orphaned
+  children, checkpoints messages before model calls/tool execution and exits after
+  the turn. Stop deletes the Pod; SIGTERM preserves available state/result, with
+  the bounded termination message as a reporting fallback.
+- Pod defaults disable API token automount, retain `hostUsers: false` and
+  `restartPolicy: Never`. Harness/example workers run as UID/GID 1000, non-root,
+  without privilege escalation or Linux capabilities. Platform admission must
+  enforce user namespaces or a supported Kata runtime and reject confinement/host
+  access bypasses. Neither Kata nor local models remove API privileges.
+- The worker mounts the Agent ServiceAccount token; its RBAC is the only API
+  boundary, so grant each Agent only what its shell may do. Pat's ServiceAccount
+  has no grants; krtek is cluster-admin. Operational reads use Driftmower and
+  builds/deploys use the build tool. Repository files remain untrusted input.
 
-Use only the Pod `metadata.namespace` fieldRef for namespace context. No namespace UID field,
-lookup, labels or environment variable, and no additional Namespace RBAC.
-Pod UID remains necessary for execution identity and safe adoption.
+Worker Pod names contain the Agent resource prefix, a stable Task UID-derived
+stem and a random incarnation. Workspace PVC names contain the Agent prefix,
+volume name and Task UID prefix. Names in `status.workspacePVCs` are retained.
+A same-name PVC with another owner is an error. Deleting a Task deletes resources
+owned by it; stopping/suspending preserves its PVC and external deployments.
 
-`chart/values.yaml` exposes `operator.host` and requires an explicit public
-`operator.apiResource` for OIDC `allowedResources`.
-`skaffold.yaml` reads it from `AGENT_OPERATOR_API_RESOURCE` in local `skaffold.env`.
-Do not use the short host for this resource: OIDC admission expands URI,
-redirect and CORS fields but does not expand `allowedResources`.
-The chart names its images `<imageRepository>/<name>:latest` by default, with
-`imageRepository` defaulting to `ghcr.io/codemowers`. Skaffold sets it empty
-and replaces the bare names with its builds, including the `image` key of the
-`agent-worker-image` and `agent-mailbox-image` ConfigMaps the operator reads.
-The local `scripts/promote-images.sh` reuses deployed ee-lte-1 image digests
-on ee-west-1, copying only the source Zot pull Secret into the existing harness
-and `agents` namespaces. It preflights platform dependencies and target OIDC
-settings, supports `--dry-run`, creates no namespaces and rebuilds no images.
-Chart `imagePullSecrets` reaches harness, worker and Mailbox Pods directly;
-pull credentials are never attached to ServiceAccounts. The Secret must exist
-in every Agent namespace that uses the promoted images.
-Release charts set `imageDigests` for all six harness images to the final
-multi-architecture manifest digests, so the packaged references are immutable.
-GitHub Actions builds images and the chart on main/master and publishes both
-images and `oci://ghcr.io/<owner>/charts/agent` only for `v*` tags. There is
-no separate cluster values file. Operator, worker and RabbitMQ defaults live
-in the chart. Published images carry OCI source, revision and version labels.
-Release packaging replaces the chart's empty `imageDigests` map with the six
-final multi-architecture manifest digests and verifies every rendered image
-reference before pushing the chart.
+`Task.status` holds bounded pending chat inputs, source-key wake timestamps,
+phase/reason, current Pod pointers, last activity/event-turn time, last turn
+summary/metrics, last build summary, MCP states, completion and references. It
+holds no conversation, tool results, event bodies or streamed text. The latest
+prompt, wake or result orders the Task list; lifecycle updates do not reorder it.
 
-## Task identity, state and execution
+A new Task receives its objective once. Pending chat starts a turn immediately.
+Event-only turns wait until `coalesceSeconds` since the previous event-started
+turn (Task override, Agent default, then 180 seconds; zero disables the delay).
+Suspended Agents/Tasks still accumulate inputs and wakes. An active Pod is never
+replaced merely because configuration changes: the next turn takes current spec.
+Unexpected failed/lost Pods suspend the Task; explicit Resume permits retry on
+its saved session. Completed Tasks retain history/workspace and do not reopen on
+source wakes. An explicit dashboard chat message clears completion and queues a
+new turn on the saved session; suspension still requires Resume. A worker completes its own Task after the result is recorded;
+another same-Agent Task can be completed immediately.
 
-Task IDs are opaque, immutable and independent of repository, issue, PR, chat
-thread or native session. A Task can start from a prompt without a repository.
-External references are aliases, not primary keys. Each Task owns one scratch PVC
-and has at most one active execution; different Tasks run as sandbox capacity
-permits. Never share a mutable checkout or implicit last CLI session between Tasks.
+## Models, session and tools
 
-Every accepted prompt/action records server-assigned identity, timestamp, actor,
-source and causation. User actors come from verified OIDC issuer/subject;
-controller prompts and recovery actions are visibly attributed to Controller;
-external actors retain connector identity; worker messages are execution-bound.
-Clients/workers cannot forge user or controller attribution. Preserve creator
-identity separately from later prompt authors and preserve original source events.
+An Agent declares `modelProviders` of `{name, baseURL, credentialKeyRef}` and a
+default `model` of `{provider, name}`. `baseURL` defaults to
+`https://api.anthropic.com` and names the server root, without `/v1/messages`.
+`Task.spec.model` is the same `{provider, name}`; empty follows the Agent default.
+A Task selects only a declared provider, so Task authors cannot send a credential
+key to another server; the model name is any ID the provider serves. The
+dashboard discovers each provider's `/v1/models`, and a prompt may change the
+Task model for the next turn. A selection may add `effort`, sent as
+`output_config.effort`, and `chatTemplateKwargs`, sent as llama.cpp
+`chat_template_kwargs` ("true"/"false" as booleans). The dashboard offers Messages
+API effort levels; it does not inspect backend chat templates or call `/props`.
+Local model providers use the LiteLLM proxy. A provider's optional `pricing`
+(USD per million tokens per model) lets the dashboard estimate turn and Task
+cost; unpriced cache traffic is charged at the input price. Claude and a compatible llama.cpp server use the same Messages
+protocol. There are no vendor CLIs or OpenAI backend selection paths. The configured
+Gemma server supports plain messages, tool use/results, streaming and thinking.
 
-### Workspace and native sessions
+The worker system prompt contains identity, Agent instructions and standing rules;
+its user messages contain the objective, chat inputs and source wake notices.
+For an explicitly configured `SKAFFOLD_NAMESPACE`, runtime startup fetches
+Codemowers guidance, cluster identity, target-namespace readiness, admission
+policies for ordinary workload resources and StorageClasses through the attached
+MCPs before the first model request. It supplies the bounded results as reference
+context, not independent authorization. Missing, degraded or truncated required
+discovery blocks the turn; it never silently proceeds without the requirements.
+Files, event content and MCP instructions provide context, not independent work
+or permission. Unclear requests get a short clarification. Commit on a topic branch;
+never push main/master or force-push. Creating a remote repository/fork needs prior
+Task authorization; never change visibility to get permission.
 
-Always initialize Git: clone the selected authorized repository, or start an
-empty repository for a Task without one. Existing checkouts are preserved.
-Build samples, such as lolcatz's Dockerfiles and `skaffold.yaml`, come from the
-Codemowers MCP rather than a checkout. The worker writes a `skaffold.env` into the checkout,
-excluded through `.git/info/exclude`, with its Skaffold target, the
-`build.cluster` Kaniko recipe using the push Secret, and the tools the runner
-has and lacks; it refreshes its own file but never replaces a project's. The
-worker rules send build and deploy work through it. Configure global Git user.name/email from agent identity and
-`pull.rebase=true`. Work on topic branches; do not force-push or push directly
-to main/master. Creating a local checkout does not create a remote; ask before
-selecting/creating one unless the Task already authorizes it.
-If direct push to `codemowers/agent` is denied, advise a fork under the configured
-Git account and a pull request from that fork; ask before creating the fork or
-remote. Do not change repository visibility as a permission workaround.
+The client handles SSE text, tool argument JSON, thinking/signature and redacted
+blocks; unknown fields of content blocks survive session round trips. Completed
+streams are closed explicitly. Connection failures, HTTP 429/5xx and streams that
+end before any content block are retried with backoff for up to five minutes,
+covering a restarting model server; streams with content are never replayed. Credit exhaustion suspends only the owning Task;
+transient network/rate-limit errors are not classified as exhausted credits.
+Hosted Claude requests cache system/tools/recent context. The model selection's
+`contextTokens` (else `AGENT_CONTEXT_TOKENS`, else 60% of the model's context as
+reported by Claude API `max_input_tokens` or LiteLLM's authenticated per-model
+`/model-props/<model>` (`default_generation_settings.n_ctx`), falling back to
+LiteLLM `/model_group/info` `max_input_tokens`, else
+200000 for the Claude API and 64000 otherwise) triggers a model summary while
+retaining a complete recent exchange. Each compaction logs a `compaction` event
+with the context before and after; turn metrics count compactions and
+`Task.status.compactions` totals them once per reported turn. If a summary leaves the context over the threshold, the threshold
+rises to 1.25× that context for the rest of the turn instead of compacting
+before every call.
+Turn metrics retain the effective compaction threshold and discovered model
+capacity. The agent dashboard shows the threshold beside context usage during a
+turn and after reload/completion; a raised threshold updates the live stream.
+The worker reserves output space within the discovered capacity and checks the
+saved session before the first request of every turn. Before switching to a
+smaller model, it summarizes with the previous model through its still-declared
+provider, then checks the summary fits the destination. Model metadata persisted
+in the session contains no endpoints or credentials.
+Compaction summaries are private session context, not ordinary assistant output. Summary
+requests do not think: `effort: low` on the Claude API, `enable_thinking: false`
+for template-driven servers.
+`AGENT_MAX_OUTPUT_TOKENS` (default 32768) bounds one response. A response cut off
+by it drops unfinished tool calls unrun, runs complete ones and asks the model to
+continue in smaller parts; three consecutive cut-offs fail the turn. Tool calls whose streamed
+arguments are not valid JSON are likewise dropped unrun with a note asking the
+model to resend them, counting toward the same limit; an empty argument string
+means no arguments.
 
-Retain native Claude/Codex/OpenCode session files on the PVC at stable paths and record the
-session ID early. Task status alone cannot restore a CLI session.
-Missing/incompatible state starts a fresh session from objective, checkout and
-prior outcomes, increments the epoch and records why. Changing CLI/model requires
-a paused Task with no active worker and a new conversation epoch; retain workspace
-and history. Full process-memory restore and filesystem snapshots are not needed.
+The PVC stores `session.jsonl`, checkout, caches and artifacts. Input receipts are
+local session metadata, not model arguments or Task delivery receipts. The worker
+persists accepted inputs before acknowledging exact IDs/wake timestamps through
+`take_inputs`; a newer wake on the same key survives an older acknowledgement.
+It pulls new steering between model calls. Later steering takes precedence.
+Each message is one appended, synced line; compaction replaces the file by rename.
+Loading truncates bytes after the last full line as a torn write; a complete
+line that fails to parse is an error.
+Unresolved tools after interruption receive an explicit unknown-outcome result;
+never automatically rerun a possibly completed external side effect.
 
-## Runner, models and project builds
+Local tools are `bash`, `read_file`, `write_file`, `edit_file`; remote tools are
+`<server>__<tool>`. MCP clients preserve sessions and reread rotating bearer-token
+files on each request. `agent_operator` model tools are `set_task_title`,
+`list_tasks`, `get_task`, `create_task`, `complete_task`. Runtime-only `take_inputs`
+and `report_turn_result` are not advertised to the model. Operator identity comes
+from TokenReview, bound live Pod UID, current Task and current Agent ownership,
+never model-provided namespace/Task arguments. Reject stale/cross-Task reports.
 
-The runner uses Ubuntu 26.04 with Node 24.22.0, Git, SSH, Bash, coreutils, find,
-tar, unzip, ripgrep, jq, curl, gh 2.102.0, tea 0.16.0, Helm 3.22.1, Python with
-venv/pip, make, C++ build tools and Go 1.27.4. The forge CLIs and Helm are verified upstream
-static binaries copied into the runner image; their versions do not come from
-Helm values or Agent specs. Do not mount Alpine/musl tool images onto PATH. Preinstall
-the npm CLIs pinned in `runner/package.json`: Claude Code 2.1.306, Codex 0.163.0 and
-OpenCode 1.19.4, whose platform binary is linked directly. Install Skaffold
-v2.25.0 from its binary release. Workers do not apt-install tools at startup.
+The worker's local `builder__skaffold_run {dir?, profile?}` packs the checkout
+(`/workspace/repo`, without `.git` or symlinks, at most 256 MiB) and POSTs it to
+`agent-builder` with a projected token for its Service audience. The service
+authenticates the worker like the Agent MCP and streams Skaffold output back as
+NDJSON; the worker logs it as `build` events for the Build tab. The service
+rewrites every build section to cluster Kaniko in the builds namespace with a
+per-build docker-config Secret and optional zot layer cache, converts `docker`
+artifacts, rejects hooks/custom/other builders/post-renderers/`requires`, deletes
+the checkout's `skaffold.env` and validates `skaffold diagnose --yaml-only`.
+Before building any image, it renders manifests offline with the tagged image
+references the build will push and runs `kubectl apply --dry-run=server` as the
+Agent's deploy identity; rejection creates no resources and prevents Kaniko from
+starting. Admission errors remain
+terminal and retain the actual server error messages.
+`skaffold build` runs as the service; `skaffold deploy --build-artifacts` impersonates
+the Agent's ServiceAccount in its `SKAFFOLD_NAMESPACE`. Each stage is classified
+from its own output and named in the error. Compile/manifest/rollout errors
+return to the model; registry, scheduling, admission, RBAC, cluster connection,
+missing credential and harness command usage failures block the turn. A blocked
+result prevents any further tool execution, including workarounds queued in the
+same model response. Test execution remains separate from this build/deploy tool.
 
-Kubectl comes from an OCI image volume; Go is bundled in the runner image. Kubectl uses upstream
-`registry.k8s.io/kubectl:v<server-version>`. The operator reads the API server
-version at startup; an Agent image volume whose reference ends in `/kubectl`
-without a tag gets that version's release tag, such as `v1.36.5` for
-`v1.36.5+k3s1`, while tagged and other tool images stay as written.
-Mount its whole `bin` directory and prepend `/opt/tools/kubectl/bin` to PATH in
-both Pod types; image subpaths must be directories. Neither image embeds kubectl.
-The runner copies `/usr/local/go` from the pinned official Go image. Its entrypoint
-prepends `/usr/local/go/bin` even when an Agent sets PATH for mounted kubectl.
-Automatic Go toolchain downloads are disabled; keep caches under the Task PVC. Python project dependencies belong in workspace
-virtual environments, not the read-only runner root filesystem.
+The runner pins Ubuntu 26.04, Node 24.22.0, Go 1.27.4, gh 2.102.0, tea 0.16.0,
+Helm 3.22.1 and Skaffold 2.25.0. It includes Git/SSH, Bash, coreutils, find, tar,
+unzip, ripgrep, jq, curl, Python/venv/pip, make and C++ build tools. Kubectl comes
+from an OCI image volume; the operator tags an untagged `/kubectl` reference with
+the API server release. Mount the whole compatible `bin` directory; image volumes
+do not run image entrypoints or merge root filesystems. Never mount musl tools
+into Ubuntu by PATH alone. Keep Go/Python/project caches on the PVC; automatic Go
+toolchain downloads are disabled. Workers do not apt-install their toolchain.
 
-All configured Agents in this checkout use OpenCode with Gemma
-`gemma-4-26B-A4B-it-UD-Q6_K.gguf` at
-`http://llama-gemma-4-26b-q6.llm.svc.cluster.local:8080/v1`. Each Agent
-credential Secret supplies `AGENT_MODEL_API_KEY` for that server.
+Images go to `<registryless>/<deploy namespace>/<image>`. The push credential is
+a one-hour token the service mints for the Agent's ServiceAccount, with the
+registry host as audience and bound to the worker Pod, so registryless applies
+that ServiceAccount's RBAC in the deploy namespace. The service may impersonate
+and mint tokens only for ServiceAccounts in `builder.agentNamespaces`, and acts
+only for the authenticated worker's. `SKAFFOLD_NAMESPACE` comes from explicit Agent
+configuration, never from the checkout. Kaniko Pod templates carry
+`skaffold-kaniko`; platform admission supplies executor image, confinement and
+permitted capabilities. The builds namespace admits no ingress and allows egress
+only to DNS, the ingress proxy and non-cluster addresses. The worker shell's
+kubeconfig defaults to `SKAFFOLD_NAMESPACE`. No Docker daemon,
+socket, hand-made Kaniko Jobs, buildpacks or alternate registry fallback.
 
-Agents select hosted Claude or Codex, or OpenCode against an OpenAI-compatible
-server named by `model.baseURL`, such as a llama.cpp server. Freeze choices per
-execution. Use Anthropic credentials for Claude, OpenAI credentials for Codex
-and the server's API key for OpenCode; provider and CLI selection must agree.
-OpenCode loads the bundled live-output plugin, which sends native events through
-the CLI's existing private stdout pipe. Partial
-text and reasoning from the main assistant session stream before parts finish;
-user input, child sessions and tool results are excluded, and completed snapshots
-replace partial text without duplication. Stop closes CLI observation without
-requiring a signal across AppArmor profiles. The worker records the partial
-result and native session, acknowledges the interrupted inputs, then exits
-PID 1 so Kubernetes terminates the CLI and every descendant tool process. A
-follow-up starts a fresh worker from the retained workspace and session. This
-Stop path is shared by Claude, Codex and OpenCode.
-OpenCode requires `baseURL` and a model name, other backends take no
-`baseURL`, and model discovery lists the server's `/models`. The worker passes
-OpenCode its whole configuration (provider `agent`, MCP servers, permissions)
-in `OPENCODE_CONFIG_CONTENT` with project configuration, default plugins, autoupdate
-and model catalog fetches disabled, and keeps the key in
-`AGENT_MODEL_API_KEY`. A local server can read a long prompt for many minutes
-before its first byte, so the model's header timeout is three hours and its
-chunk timeout one hour; MCP requests get ten minutes. It names the session after the Task, which skips
-OpenCode's extra title request, and resumes it from OpenCode's SQLite store.
-Selected provider Secret references are optional for Pod creation. A worker
-without a usable API key for its selected CLI records a failure and exits
-nonzero before workspace setup; it never switches to the other provider.
+## Credentials and advertisement
 
-### Namespace build contract
+Each Agent names one same-namespace `credentialSecretRef`. Only the worker receives
+its keys through `envFrom`; operator-set variables override template variables.
+The model key is `AGENT_MODEL_API_KEY`. GitHub uses `GH_TOKEN` for github.com and
+`*.ghe.com`, otherwise `GH_ENTERPRISE_TOKEN`; Gitea uses `GITEA_TOKEN`; a credentialed
+MCP uses `MCP_<NAME>_TOKEN`. A `credentialKeyRef` selects a different key of that same
+Secret. Model/Git keys are also explicit required references so missing keys fail
+Pod creation rather than falling back to another credential.
 
-Workers reach the Kubernetes API with their own ServiceAccount. When its token
-is mounted, the worker writes an in-cluster kubeconfig (context `in-cluster`,
-rotating `tokenFile`) and sets `SKAFFOLD_KUBE_CONTEXT`. It does not set
-`SKAFFOLD_NAMESPACE`: RBAC decides which workload namespaces it may deploy into,
-the Driftmower MCP lists them, and the Agent's Pod template environment sets it.
-Process environment overrides a project's `skaffold.env`, whose context names a
-workstation's kubeconfig. If it can read `zot-registry-cluster-push-kaniko` in its own
-namespace, it sets `SKAFFOLD_DEFAULT_REPO` to that Secret's single registry
-host followed by the Agent name, without exposing the credential; otherwise
-the Agent's Pod template sets it. Values from the Agent's Pod template
-environment take precedence. Do not duplicate kubeconfig or
-context in Skaffold YAML, rewrite endpoints or perform human OIDC bootstrap in a
-worker. Push only with `zot-registry-cluster-push-kaniko`, never the reflected
-pull Secret, and do not generate registry users or mutate credentials.
+The worker writes gh, tea and per-host Git credential configuration into its
+memory-backed credential volume. No token belongs in the checkout or global Git
+config. Remove ambiguous CLI-wide token/login variables when several configured
+hosts could receive them. Only the matched forge provider gets checkout authority.
+The operator reads only explicitly allowed credential Secret names for model/forge
+probes and assignment checks, never Secret list/watch. Webhook receiver Secret get
+is separate receiver authority. Device keys are never worker projections.
 
-Prefer Kaniko through `skaffold build`/`skaffold run`. Check missing
-configuration against `skaffold schema get` and validate it offline with
-`skaffold diagnose --yaml-only` first. For v4beta11 use `manifests.rawYaml`, not
-invented deploy.kubectl manifest fields. Validation executes no commands/hooks
-and does not establish RBAC or admission success.
+`ClusterMCPServer` and same-namespace `MCPServer` advertise endpoints. A current
+SubjectAccessReview for custom verb `use` decides worker attachment; namespaced
+entries override cluster entries. Explicit audiences or in-cluster Service-derived
+`<service>.<namespace>` audiences get projected tokens. `credential: true` selects
+a scoped Agent Secret key instead and conflicts with an audience. Servers still
+authorize every call; wildcard `use` is not universal data authorization. Attach
+only native token/RBAC servers, appropriately scoped credential servers or harmless
+authless services. Disabled MCPs are omitted from the next turn; the operator MCP
+is required. No periodic probe/replacement/control-queue mechanism exists.
 
-Check exact get access to the push Secret through Driftmower. Skaffold Kaniko Pod
-templates carry `skaffold-kaniko` and name the executor container `kaniko`;
-platform admission supplies the executor image, OCI format and builder isolation/
-capabilities. Direct Kaniko requires an explicitly requested verified workflow.
-Failed or unclear infrastructure is a blocker: report it and stop. Do not switch
-builders, registries, namespaces, privileges or mounts as a workaround. Do not
-recommend Docker/Compose inside workers; they have no Docker daemon/socket.
-Never change repository/package visibility or publish to personal/ephemeral
-registries to make deployment work. New remotes default private unless explicitly
-requested public. Forward credentials only to their verified service.
+Public laptop Browser/Feeds MCP access stays behind resource-bound human OIDC,
+custom `use` checks and namespace access checks. Strip human credentials before
+proxying Browser, bind sessions to the user and expire them after inactivity.
 
-## MCP and outcome ownership
+## Event intake, mail and feeds
 
-MCP scopes are layered: Codemowers is global advisory, Driftmower is cluster
-capabilities/readiness, Agent is this execution's namespace facts and reporting.
-Remote machine access uses projected ServiceAccount tokens verified through
-TokenReview. This cluster's Driftmower MCP is
-`http://mcp.driftmower.svc:3000/mcp`. Its ServiceAccount token audience is the
-advertised protected resource,
-`https://mcp.driftmower.ee-lte-1.codemowers.io/mcp`, including for internal calls. Controller probes use controller
-identity; worker bridges reread rotating tokens per request and preserve sessions.
-Never copy personal OAuth credentials or tokens into CLI configuration.
+Webhook, mail and wake endpoints use `agent-operator-intake` on internal port 8084,
+with audience `agent-operator-intake.<harness namespace>`. The Ingress never routes
+intake or execution-bound MCP. A receiver POST succeeds after durable Task routing;
+an API outage returns 503 for sender retry. Webhook intake accepts only the configured
+harness webhook ServiceAccount. Mail accepts only the Mailbox ServiceAccount of its
+namespace, with matching live Mailbox UID. Direct wake also requires the exact
+Task's custom `wake` verb. A CronJob can POST `{key?, at?}` to
+`/internal/v1/namespaces/<namespace>/tasks/<task>/wake`.
 
-Harness-owned HTTP requests identify as `codemowers-agent (+https://github.com/codemowers/agent)`;
-native Claude/Codex/OpenCode and Kubernetes API requests retain their own user agents.
+Webhook receivers authenticate HMAC, audience-bound ServiceAccounts or Ed25519;
+CIDRs/GitHub hook ranges can restrict authenticated senders further. Trust
+X-Forwarded-For only from configured proxy CIDRs. Namespaced receivers bind locally;
+cluster receivers fan out only through authorized bindings with key prefixes.
+Protocols evaluate bounded CEL and allowed canonical key prefixes. A receiver key
+holder can forge deliveries; GitHub/Gitea do not sign headers or timestamps. Keep
+receiver Secrets with their owner. Signed ping/verification calls do not wake work.
+Log every `/hooks` hit and its HTTP/auth/routing outcome; never log raw payloads,
+signatures, credentials, query strings, submitted text, alert labels or annotations.
 
-| Operator Agent MCP tool (`agent_operator`) | Purpose |
-| --- | --- |
-| `set_task_title` | Short display title for the worker's own Task |
-| `report_progress` | Bounded semantic progress/question, not completion |
-| `list_tasks`, `get_task`, `create_task`, `complete_task` | Same-Agent Task discovery, deduplicated creation, optionally suspended, and audited completion |
-| `report_turn_start`, `report_turn_progress`, `report_turn_result`, `report_mcp_probe` | Worker runtime reporting; not for model use |
+Receivers send only routing metadata: binding identity, canonical key, protocol,
+event type and actor. The operator resolves live binding/Agent/fallback configuration.
+Mail sends bounded RFC 5322 headers for routing and a UID cursor, never bodies.
+Tasks store only the latest timestamp/source per changed key; delivery is at least
+once and repeated notifications coalesce by key, not by similar body text.
 
-The `feeds` MCP provides `list_feeds` and `list_feed_items` for the Feeds of
-the worker's own namespace when the crawler is enabled.
+Canonical keys are exact resource URIs, lowercasing scheme/host and dropping trailing
+slashes while rejecting queries, fragments and user info. Forge issues/PRs use
+`https://<forge>/<owner>/<repo>/issues/<number>` with lowercase owner/repo; Slack
+threads use their root URL, mail uses `mid:<root Message-ID>`. External references
+provide links/checkout context and never decide routing. Duplicate exact claims
+within an Agent use its fallback. With no claim, the longest matching TaskPolicy
+keyPrefix/eventTypes wins; ties create nothing. `forgeAssignment` verifies current
+open/assigned status with the configured account; mail headers alone never create
+Tasks. Ignore self-actor forge events only with a current matching forge snapshot.
+Closing a Task's primary issue/PR key completes it without a model wake.
 
-Each `mailbox-<name>` MCP provides `send_email` (verb `send`) and
-`list_mail_folders`, `list_mailbox_messages` and `read_mail_message`
-(verb `read`), as configured
-by the Mailbox's SMTP and IMAP sections.
+Workers read activity at its source and reply there; issue participants cannot see
+dashboard chat. Slack-to-alert linking/key claiming/reopening is not implemented;
+never infer it from similar content or complete a shared fallback for one thread.
 
-The `devices` MCP provides `list_devices`, `device_shell`,
-`device_file_read` and `device_file_write`. Access is granted per Device through
-Kubernetes RBAC on the worker ServiceAccount and checked on every call.
+A Mailbox Pod owns IMAP/SMTP in separate containers with protocol-scoped Secrets;
+only its MCP container gets an API token and no mail credentials. The IMAP container
+uses IDLE, reads headers and POSTs metadata; its cursor advances only after routing.
+MailBindings use bounded declarative header matchers/RE2 captures/templates, with
+ambiguous duplicate headers failing closed. The receiving mail server supplies
+SPF/DKIM/DMARC results; do not invent those verdicts. Exact key matches can record
+Mailbox UID/folder/root Message-ID/thread ID references; these do not alter routing.
+MCP attachment requires `read` or `send` on the Mailbox. Optional `agentRef` pins it
+to that Agent even when other workers have broad RBAC. Every MCP call checks exact
+Mailbox access, then forwards over loopback to protocol services. SMTP acceptance
+is success; an unknown transport outcome is not automatically retried. Optional
+Sent-copy archiving uses the same RFC bytes after SMTP acceptance; archive failure
+is separate so a retry cannot send the message twice.
 
-Workers authenticate to the operator with audience-bound Pod tokens.
-Reject stale/cross-Task reporting; namespace and Task identity come from the
-binding, not model arguments. The controller verifies actual worker termination,
-results and external evidence. MCP progress or a model completion claim does not
-own lifecycle. Missing final reports must remain recoverable from worker output
-and observed exit state; successful exit does not establish acceptance criteria.
-A replacement worker reports a turn its predecessor finished but did not report
-from the PVC receipt, so the operator accepts result times back to the Task's
-creation rather than the Pod's. Completed receipts older than the Task object
-are acknowledged without importing their responses or applying historical
-credit-exhaustion suspensions, so retained workspaces do not block resume.
+Feeds poll public HTTPS addresses only, with conditional requests. Seed the first
+recorded items silently, retain the latest 100 items/first-seen cursors, and persist
+new items plus `pendingWakeAt` before waking bound Tasks. Retry a pending wake before
+the next poll. The wake carries the Feed URL/time; workers use `list_feeds` and
+`list_feed_items` to read the items in their own namespace. FeedBinding selects the
+Task; the crawler's `wake` grant does not make feed content trusted instructions.
 
-Agents may also share a namespace with the harness, but developer grants belong
-only in project namespaces: the shared `developer` role includes Secret access.
-Skaffold checks the Kaniko push Secret before mounting it. When an Agent sets
-`spec.resourcePrefix`, the cluster's
-`agent-resource-prefix` admission policy, which takes the Agents of the
-request's namespace as parameters, confines its worker ServiceAccount within
-the Agent's own namespace to resources with that prefix: create, update,
-delete and exec, plus Pod and Pod-template ServiceAccounts,
-Secret references and PVC mounts. Skaffold `kaniko-*` builder Pods labelled
-`skaffold-kaniko` and the shared `zot-registry-cluster-push-kaniko` Secret are
-excepted. The operator passes the prefix to the worker as
-`AGENT_RESOURCE_PREFIX`. Writes into other namespaces, and every write of an
-Agent without `resourcePrefix`, are decided by plain, namespace-scoped RBAC,
-so an admin Agent such as `krtek` needs only its cluster-admin binding.
+## Device bridge
 
-`codemowers.io/created-by` creator annotations are immutable after creation.
-The worker rules tell confined workers to use their prefix.
-Developer workers use the platform-owned `developer` ClusterRole, shared with
-human developers and bound only in approved project namespaces. Its explicit
-rules govern available platform APIs; project Secrets, workload exec and
-port-forward are included. A namespace RoleBinding does not grant cluster-wide
-CRD, Node or Namespace reads, even if the ClusterRole lists those resources.
-Discover schemas through Driftmower and separately check intended operations.
-Do not add RBAC without explicit user direction. Existing workload exec/attach
-permission is not permission to introduce Pod-exec diagnostic endpoints.
+The optional bridge owns device-agent WebSockets, live Device status and named
+Secret reads limited by chart RBAC. Workers receive a token for the bridge Service,
+never a Device key. Check TokenReview and a SubjectAccessReview on the exact Device
+for each command: custom `exec`, `read`, `write`, respectively for `device_shell`,
+`device_file_read`, `device_file_write`. Standard `get` grants no device command.
+`write` can become code execution and requires the same trust as `exec`. A rotated
+key or deleted Device closes the connection. With the bridge disabled, omit its
+workloads, routing, advertisement and token projection.
 
-## Event routing and communication
+## Dashboard and observability
 
-Authenticate receivers, bind them to installation/namespace identity and persist
-accepted events before acknowledgement. Payloads cannot choose tenant, credentials
-or arbitrary repositories. Exact references route deterministically to canonical
-Tasks; do not run a routing LLM in the current controller.
+Use public-client OIDC Authorization Code PKCE S256. No browser client Secret or
+BFF. Validate API access token issuer/signature/audience/expiry and `at+jwt`; ID
+tokens are not API credentials. Keep the OIDC user/refresh token in localStorage
+and redirect transactions in sessionStorage; clear the user on sign-out and renew
+for the configured API resource. Never put tokens in URLs or workers.
 
-### Communication
+Explicit `Agent.spec.access` users (`sub`) and groups decide dashboard access when
+present; an empty list admits nobody. Otherwise use SubjectAccessReview on the
+Agent: `get` reads Tasks/history/live, `prompt` creates/prompts/stops/toggles MCPs,
+`suspend` controls Task/Agent suspension. Delete additionally requires delete on
+the Task unless admitted by explicit Agent access. Verify Task ownership/UID on
+all access. Readers receive a read-only timeline, without prompt/control actions.
 
-Assume collaborators are senior engineers. Keep communication brief and direct,
-focused on outcomes, blockers and decisions requiring input. Give detailed plans,
-explanations and logs when requested. Progress updates cover meaningful changes
-or blockers; skip routine narration, acknowledgements and repeated summaries.
-Final reports briefly state the result, relevant validation and material limitations.
+The dashboard fetches history through a bounded, authorized Loki query, scoped to
+namespace, worker container, Task UID-derived Pod names and full Task UID.
+Configure `history.lokiURL`/`history.tenant` from discovery. Logs are subject to Loki
+retention and availability; errors are shown, never treated as an empty transcript.
+Any operator replica proxies the active worker's `/live` SSE after authorization,
+using its random per-Pod token. Each `/live` connection receives one full
+snapshot, then patches with new items, appended text, changed tool fields and new
+build lines, so live text is never clipped; the worker caps live text at 16 MiB
+per turn with a visible notice. Live snapshots distinguish runtime startup, model
+requests, tools, response processing, compaction and turn finalization; only an
+active model request is labeled Working. Pod startup remains a Kubernetes lifecycle
+state, distinct from runtime startup. The dashboard shows latest-request context
+(including cached input) separately from cumulative turn input, output, cache
+reads/writes, request count and timing. Compaction requests count in turn usage;
+metrics update after each model response and persist with the final turn result.
+No replica-local turn relay, status checkpoint or probe request
+exists. API SSE carries only change hints.
 
-For issue-backed Tasks, the original Git issue is the primary communication
-anchor; for standalone PR Tasks, that PR is. Mail and chat are secondary, even
-when they trigger the next turn. Workers post meaningful results, blockers and
-confirmation questions there, read existing comments to avoid duplicates, and
-summarize relevant mail or chat decisions without copying private messages or
-credentials. `report_progress` records UI state and publishes no comment.
+The worker logs ordered JSON conversation items to stdout: user/wake, assistant,
+thinking, tool call/status with masked arguments kept as objects (string
+fields up to 8 KiB, file bodies up to 32 KiB; secret values masked, `$`
+references kept) and final metrics. Never
+stream or store tool results in chat logs. Live and historical transcripts preserve
+text/thinking/tool interleaving; tool status updates stay at the original position.
+Thinking entries with no visible text show an explanatory note instead of an
+empty expandable box. Normal hosted Claude requests explicitly request adaptive
+thinking with summarized display; compaction requests keep thinking disabled.
+Agent turns render one step per model call (history from `working`/
+`compacting` activity and usage events; live steps start when thinking or text
+follows a tool call), fold older steps, and show tool calls as one-line rows
+that open to highlighted commands and file bodies. Complete, redacted tool
+argument JSON updates live rows while the rest of the model response is still
+streaming; read_file rows put the filename first. Invalid or output-cut argument
+blocks are marked failed. Queued calls do not execute until the response ends.
+The Context tab reads the latest normal model request from the running worker
+through an authorized operator proxy using its per-Pod token and verified Task
+ownership. It shows system instructions, tool definitions, messages/tool results
+and compaction summaries. Snapshots are bounded to 16 MiB and recognized
+credentials plus opaque binary/signature content are redacted without changing
+model input. Context bodies never enter Task CRDs, logs or live SSE; SSE carries
+only an in-memory revision. The browser lazily loads up to four snapshots in
+memory, clears them on sign-out, and labels a retained snapshot after the worker
+exits. A fresh page cannot inspect a finished worker's session; the durable
+session remains on the workspace PVC.
+The Build tab shows build output and summary beside Chat. A saved turn result
+overrides any stale live build state; finished builds show retained logs from
+the corresponding turn rather than a cached in-progress snapshot. Build logs
+render ANSI SGR colors as styled text nodes; terminal controls and OSC commands
+are discarded, and log text never becomes HTML or clickable terminal links. Agent bubbles are right,
+human/wake bubbles left, with sanitized Markdown and safe external links. Keep
+one Send action and separate Stop; steering is pulled between model calls. Preserve
+IME handling, Enter/Shift+Enter, mobile drawer, OIDC return URLs, model discovery,
+Agent selector, resource settings, drafts and useful forge links. Product drafts
+remain in `operator/internal/api/public/drafts.json` and copy editable objectives.
 
-Log every `/hooks` hit before parsing and its completed HTTP/auth/routing outcome,
-including rejected/malformed calls. Allowlist bounded delivery/event/action,
-verified repository/issue/actor IDs and Task links; alerts expose count/status only.
-Never log raw payloads, submitted body text, signatures/auth headers, query strings,
-URLs, alert labels/annotations or credentials.
+Metrics come from current Task status on operator scrape and per-turn worker token/
+duration counters on port 9464. Workers update token counters after each model
+request and export output/input ratio and request-duration histograms by model,
+normal/compaction kind and bounded input-context bands. Ratio input includes
+cache reads/writes; failed or zero-input requests do not contribute ratios.
+Structured request_usage events retain the same measurements in logs.
+PodMonitor labels Agent/Task from trusted Pod labels,
+not worker-supplied labels. Harness HTTP uses
+`codemowers-agent (+https://github.com/codemowers/agent)`; Kubernetes clients keep
+their native user agent.
 
-## Web UI, authorization and sharing
+## Current installation and trust limits
 
-Use a public-client OIDC Authorization Code PKCE S256 SPA with no browser client
-secret or BFF. Use the provisioned issuer/client/origin/redirect configuration,
-exact redirects and API-scoped access tokens. Validate signature, issuer, audience,
-expiry and `at+jwt` type on API requests; ID tokens are not API credentials.
-Identify users by verified issuer/subject and apply authorization on each request.
-Persist the OIDC client's user record, including its refresh token, in browser
-localStorage so a signed-in session survives reloads. Keep redirect transaction
-state in sessionStorage, clear the stored user on sign-out, and renew API-scoped
-access tokens with the configured resource. Never put tokens in URLs, history or
-workers. The API still validates every bearer token and its current authorization.
+This checkout uses `codemowers-agent-system`, dashboard/webhook short hosts and the
+existing `agents` namespace. Developer matmlazi's platform-owned `developer`
+ClusterRole is bound separately in demo/vt/planner, never agents; it includes project
+Secrets and workload exec/port-forward, not RBAC management. Pat's worker has no API
+grants/default token. Krtek is the cluster administrator. Do not extend grants to
+repair inventory. Workers may use several workload namespaces; hosting a worker in
+a separate quota namespace from its Agent is not implemented.
 
-This instance permits `github.com:codemowers:admins` in OIDCClient and API. Explicit
-subject/group allowlists override namespace membership; namespace membership is
-a fallback only when no explicit allowlist exists. UI gets no Kubernetes or bot
-credentials. Anonymous public draft/shared views are separately scoped below.
+In the security segmentation example, support has greatest external prompt-injection
+exposure, developer greatest supply-chain/privilege-escalation exposure, and admin
+greatest sensitive-data disclosure risk. Preserve API, namespace, credential and
+source boundaries regardless of model/runtime. See `docs/security-model.md`.
 
-### Task screens and provenance
-
-- A combobox selects the active Agent and filters the sidebar Task list. It is
-  in the desktop header and below Tasks in the mobile burger drawer.
-  The sidebar New button opens an editable Task objective form in the main pane.
-  Show the selected Agent's effective CPU/memory requests and limits and idle
-  timeout there. Agent status holds bounded, non-secret GitHub/Gitea capability
-  snapshots for repository and creation links; refresh on Agent and Task-count
-  changes. Show the check time and stale-data caveat in the UI. Treat uncertain
-  token or organization permission as unknown.
-  Selecting a bundled product draft copies its text into that ordinary objective;
-  there is no separate draft or reference field in the Task. The selected Agent
-  determines the CLI and a provider-discovered model can override its default.
-- List at most ten accessible repositories per configured GitHub or Gitea forge
-  with counts, external links and creation destinations. Distinguish organization
-  policy/token uncertainty; do not probe by creating repositories. Creation
-  links open the corresponding forge.
-- Task URLs select the exact Task. List labels are `org/repo #123 Title`, ellipsized
-  with a full tooltip. Desktop sidebar is at least 30em and resizable by pointer/
-  keyboard with locally retained width; below 900px it is a burger drawer.
-- Use compact title/status/actions and optional repository link. Pod/draft/model
-  details belong in settings/tooltips, not duplicate heading/status rows or UUIDs.
-  Show worker dots, actual Pod names in lifecycle/countdown, clear busy/queued/running
-  prompts and idle time. Use Awaiting input after a completed response.
-- Human bubbles are left, agent bubbles right. Display configured agent identity
-  and author/time once, without IdP URLs. GitHub names link in a new tab; GitHub
-  avatars fall back to stable defaults. These display identities do not
-  establish authorization.
-- Merge consecutive progress/result chunks for one execution, with sanitized
-  Markdown. Links/bare URLs/URL-only inline code open new tabs with noopener/noreferrer;
-  fenced code stays code. Never show raw tool results or credential commands in
-  the timeline.
-- Render operator lifecycle and control events as compact system lines.
-- Keep Suspend/Resume mutually exclusive; actions share a row. Enter submits,
-  Shift-Enter is multiline and IME composition does not submit.
-- Report turn duration and input/output/cache tokens on agent bubbles. Show
-  proxy errors such as a 504 as readable text with their HTTP status.
-- Use restrained Matrix greens, red errors and amber pending states. On desktop a
-  long tagline ends in an ellipsis with the full text in a tooltip; on mobile the
-  tagline and the signed-in name are hidden and the avatar remains the sign-out
-  button. Keep automatic header height and a bottom composer with a scrolling
-  timeline filling the remaining viewport. Link the brand to codemowers/agent on GitHub.
-
-### Drafts
-
-Product drafts live in the embedded UI `operator/internal/api/public/drafts.json`.
-Paint, File drop and Pad retain product-specific requirements. Selecting one
-copies editable text into the ordinary Task objective. Task creation requires
-OIDC authentication and the Agent `prompt` verb.
-
-## Declarative examples
-
-Use the current [developer](examples/agents/matmlazi.yaml),
-[customer support](examples/agents/patpalouk.yaml) and
-[admin](examples/agents/krtek.yaml) Agent examples and the
-[`codemowers.ai/v1alpha1` API types](operator/api/v1alpha1/), and the CRD schemas
-generated from them in [chart/crds/](chart/crds/), as the executable contract.
-Namespace administrators supply the two fixed Secrets described above and
-select individual keys in Agent specs. The operator creates Tasks and owns
-Task specs; worker observations are validated and written to Task status by
-the operator.
-
-## Deferred directions
-
-Executable image mounting for Claude/Codex, language-base selection and a static Go
-worker adapter remain exploratory. Image volumes expose read-only files, not merged
-root filesystems; image entrypoints/env do not run. Verify executable paths, absolute
-symlinks, loaders/libraries and native session/MCP behavior before changing the
-production npm installations. Mount compatible directories and combine PATH.
-An Alpine/musl utility image cannot be assumed executable in Ubuntu by PATH alone.
-A static adapter would still need the coding CLI, Git/toolchain, credentials, PVC
-state and execution-envelope/progress/result/resume/interruption contract.
-
-AX schemas and runner supervision/workspace hooks are possible design references.
-Any reuse must preserve this harness's tenant authority, execution identity, CLI
-configuration and progress/result contract; AX/Agent Substrate is not a runtime
-dependency. Memory restore, filesystem branching, cross-namespace delegation,
-billing and a full sandbox portal remain outside the initial scope.
-
-Future reporting may add waiting/artifact/follow-up proposals; they do not transfer
-lifecycle authority to the model. Persist timers and pending questions, reconcile
-them after restarts and clean or retain Task-created workloads by explicit policy;
-stopping a worker alone does not delete its deployments. CI/review/chat connectors
-need duplicate/out-of-order delivery, loop suppression, pause and stale-report
-verification. Shared control/queue behavior must remain identical across sources.
-
-<!-- codemowers/agent task 9e36be24-a85c-4053-907d-2efe513a1346 -->
+Verification: `go generate ./api/...`, `go vet ./...`, `go test ./...` in operator;
+`npm test` at root; chart render/lint; real-model `-tags=eval` behavior tests for every
+prompt/tool change. Use Skaffold cluster Kaniko or the workstation `local` profile
+for image builds. Live acceptance includes namespace discovery, build/deploy,
+blocked infrastructure, Stop/resume, issue/mail/feed wakes, ordered tool activity,
+and history after reload. Report incomplete checks candidly.

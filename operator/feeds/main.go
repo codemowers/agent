@@ -28,7 +28,7 @@ func main() {
 	var wakeURL, tokenFile, probeAddr, mcpAddr string
 	// The crawler runs in the harness namespace beside the operator.
 	namespace := os.Getenv("POD_NAMESPACE")
-	flag.StringVar(&wakeURL, "wake-url", agentsv1alpha1.OperatorWakeURL(namespace), "Base URL of the operator wake endpoint.")
+	flag.StringVar(&wakeURL, "wake-url", agentsv1alpha1.OperatorIntakeURL(namespace), "Base URL of the operator wake endpoint.")
 	flag.StringVar(&tokenFile, "token-file", "/var/run/agent-wake/token", "Projected token for the wake Service's audience.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address for health probes.")
 	flag.StringVar(&mcpAddr, "mcp-bind-address", ":8080", "Address for the workers' feeds MCP.")

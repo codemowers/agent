@@ -17,8 +17,11 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.model.backend
-      name: Backend
+    - jsonPath: .spec.model.provider
+      name: Provider
+      type: string
+    - jsonPath: .spec.model.name
+      name: Model
       type: string
     - jsonPath: .status.taskCount
       name: Tasks
@@ -79,12 +82,9 @@ spec:
                 type: object
               coalesceSeconds:
                 description: |-
-                  CoalesceSeconds is the default event coalescing window of its Tasks.
-                  The first event on a routing key wakes the Task at once and opens the
-                  window. Within it, events from other bindings are notifications of the
-                  same activity and only recorded; events from the same binding receive
-                  one trailing wake. Zero wakes on every event; nil defaults to three
-                  minutes.
+                  CoalesceSeconds is the default minimum time between event-started turns
+                  of its Tasks; events within it accumulate as wakes. Chat prompts start a
+                  turn at once. Nil defaults to three minutes.
                 format: int32
                 maximum: 86400
                 minimum: 0
@@ -94,7 +94,7 @@ spec:
                   CredentialSecretRef names the Secret in the Agent's namespace whose keys
                   the worker container receives as environment variables. The model, Git
                   provider and credentialed MCP server tokens are read from fixed keys of
-                  it, such as ANTHROPIC_API_KEY, GH_TOKEN and MCP_<NAME>_TOKEN, unless a
+                  it, such as AGENT_MODEL_API_KEY, GH_TOKEN and MCP_<NAME>_TOKEN, unless a
                   credentialKeyRef selects another key of the same Secret.
                 properties:
                   name:
@@ -145,58 +145,139 @@ spec:
                     ? p.credentialKeyRef : p.type == ''gitea'' ? ''GITEA_TOKEN'' :
                     (url(p.serverURL).getHostname() == ''github.com'' || url(p.serverURL).getHostname().endsWith(''.ghe.com''))
                     ? ''GH_TOKEN'' : ''GH_ENTERPRISE_TOKEN'')).size() == 1)'
-              idleSeconds:
-                description: |-
-                  IdleSeconds is copied into new Tasks. Zero shuts the worker down as soon
-                  as its queue is empty after a completed turn; nil defaults to one hour.
-                format: int32
-                maximum: 86400
-                minimum: 0
-                type: integer
               instructions:
                 description: |-
-                  Instructions describes the Agent's role to its workers. They lead the
-                  first prompt of each native session and the next prompt after a change.
+                  Instructions describes the Agent's role; it is part of every turn's
+                  system prompt.
                 maxLength: 4096
                 type: string
               model:
-                description: Model selects the AI backend and its credential secret.
+                description: Model is the default for Tasks that select none.
                 properties:
-                  backend:
-                    description: Backend is claude, codex or opencode.
+                  chatTemplateKwargs:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      ChatTemplateKwargs are sent as chat_template_kwargs, the variables a
+                      llama.cpp chat template reads, such as reasoning_effort or
+                      enable_thinking. "true" and "false" are sent as booleans. The Claude API
+                      rejects the field, so set it only for template-driven servers.
+                    maxProperties: 8
+                    type: object
+                    x-kubernetes-validations:
+                    - message: chat template variables are snake_case names with values
+                        of at most 64 characters
+                      rule: self.all(k, k.matches('^[a-z_][a-z0-9_]{0,63}$') && size(self[k])
+                        <= 64)
+                  contextTokens:
+                    description: |-
+                      ContextTokens is the request context size that triggers compaction.
+                      Unset, the worker uses AGENT_CONTEXT_TOKENS or 60% of discovered model
+                      capacity, falling back to 200000 for the Claude API and 64000 otherwise.
+                      The threshold is capped to reserve response space within model capacity.
+                    format: int32
+                    maximum: 2000000
+                    minimum: 8000
+                    type: integer
+                  effort:
+                    description: |-
+                      Effort is sent as output_config.effort, the Messages API reasoning
+                      effort. Servers that do not read it ignore it.
                     enum:
-                    - claude
-                    - codex
-                    - opencode
-                    type: string
-                  baseURL:
-                    description: |-
-                      BaseURL is the OpenAI-compatible API, ending in /v1, that the opencode
-                      backend calls, such as a llama.cpp server.
-                    maxLength: 2048
-                    pattern: ^https?://[^/?#@]+(/[^?#]*)?$
-                    type: string
-                  credentialKeyRef:
-                    description: |-
-                      CredentialKeyRef selects another key of the Agent's credential Secret
-                      than the backend's default: ANTHROPIC_API_KEY, OPENAI_API_KEY or
-                      AGENT_MODEL_API_KEY.
-                    maxLength: 128
-                    pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+                    - low
+                    - medium
+                    - high
+                    - xhigh
+                    - max
                     type: string
                   name:
-                    description: Name is the provider model identifier. Empty uses
-                      the CLI default.
+                    description: Name is the model identifier the provider serves.
                     maxLength: 200
+                    minLength: 1
+                    pattern: ^[^\x00-\x20\x7f]+$
+                    type: string
+                  provider:
+                    description: Provider names an entry of the Agent's modelProviders.
+                    maxLength: 63
+                    minLength: 1
                     type: string
                 required:
-                - backend
+                - name
+                - provider
                 type: object
-                x-kubernetes-validations:
-                - message: opencode requires baseURL and name; other backends take
-                    no baseURL
-                  rule: 'self.backend == ''opencode'' ? has(self.baseURL) && has(self.name)
-                    : !has(self.baseURL)'
+              modelProviders:
+                description: |-
+                  ModelProviders are the Messages API servers Tasks may use, each with
+                  its credential key. Tasks choose a model only among these servers.
+                items:
+                  description: |-
+                    ModelProvider is an Anthropic Messages API server: the Claude API, or a
+                    compatible server such as llama.cpp.
+                  properties:
+                    baseURL:
+                      default: https://api.anthropic.com
+                      description: BaseURL is the server without the /v1/messages
+                        path.
+                      maxLength: 2048
+                      pattern: ^https?://[^/?#@]+(/[^?#]*)?$
+                      type: string
+                    credentialKeyRef:
+                      description: |-
+                        CredentialKeyRef selects another key of the Agent's credential Secret
+                        than AGENT_MODEL_API_KEY.
+                      maxLength: 128
+                      pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+                      type: string
+                    name:
+                      description: Name identifies the provider within the Agent.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    pricing:
+                      description: |-
+                        Pricing lets the dashboard estimate turn and Task cost from token
+                        usage. Models without an entry show no cost.
+                      items:
+                        description: |-
+                          ModelPrice is a model's price in US dollars per million tokens, as a
+                          decimal string.
+                        properties:
+                          cacheRead:
+                            pattern: ^[0-9]{1,6}(\.[0-9]{1,6})?$
+                            type: string
+                          cacheWrite:
+                            pattern: ^[0-9]{1,6}(\.[0-9]{1,6})?$
+                            type: string
+                          input:
+                            pattern: ^[0-9]{1,6}(\.[0-9]{1,6})?$
+                            type: string
+                          model:
+                            maxLength: 200
+                            minLength: 1
+                            type: string
+                          output:
+                            pattern: ^[0-9]{1,6}(\.[0-9]{1,6})?$
+                            type: string
+                        required:
+                        - input
+                        - model
+                        - output
+                        type: object
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - model
+                      x-kubernetes-list-type: map
+                  required:
+                  - name
+                  type: object
+                maxItems: 16
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               resourcePrefix:
                 description: |-
                   ResourcePrefix confines the worker ServiceAccount, through the
@@ -269,17 +350,18 @@ spec:
                 type: object
               suspend:
                 description: |-
-                  Suspend stops the workers of every Task of the Agent and keeps new ones
-                  from starting, retaining PVCs, native sessions and queued messages. Each
-                  Task keeps its own spec.suspend, so resuming the Agent resumes only Tasks
-                  that are not suspended themselves.
+                  Suspend stops the turns of every Task of the Agent and keeps new ones
+                  from starting; prompts and wakes keep accumulating. Each Task keeps its
+                  own spec.suspend, so resuming the Agent resumes only Tasks that are not
+                  suspended themselves.
                 type: boolean
               template:
                 description: |-
-                  Template is the worker Pod template. The operator:
-                    - deep-copies template and appends workspace PVC and credential volumes
-                    - supplies task, model and broker environment to the container named worker
-                    - sets the worker image from the agent-worker-image ConfigMap
+                  Template is the turn Pod template. The operator:
+                    - deep-copies template and appends workspace PVC and token volumes
+                    - supplies task and model environment to the container named worker
+                    - sets the worker image from the agent-runner-image ConfigMap
+                    - projects the API token and the build service token into the worker
                     - enforces restartPolicy=Never and hostUsers=false
                     - defaults serviceAccountName to "agent-worker-<Agent name>" when empty
                 properties:
@@ -9126,6 +9208,12 @@ spec:
                 x-kubernetes-validations:
                 - message: template.spec is required
                   rule: has(self.spec)
+              title:
+                description: |-
+                  Title is the Agent's display name in the dashboard; the resource name
+                  stays its identity.
+                maxLength: 63
+                type: string
               volumeClaimTemplates:
                 description: |-
                   VolumeClaimTemplates become one PVC per Task per entry, mounted by
@@ -9353,8 +9441,12 @@ spec:
             required:
             - credentialSecretRef
             - model
+            - modelProviders
             - template
             type: object
+            x-kubernetes-validations:
+            - message: model.provider must name an entry of modelProviders
+              rule: self.modelProviders.exists(p, p.name == self.model.provider)
           status:
             properties:
               conditions:

@@ -6,18 +6,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-const (
-	DefaultIdleSeconds     int32 = 3600
-	DefaultCoalesceSeconds int32 = 180
-)
-
-// AgentIdleSeconds resolves the Agent's default for newly created Tasks.
-func AgentIdleSeconds(agent *Agent) int32 {
-	if agent.Spec.IdleSeconds != nil {
-		return *agent.Spec.IdleSeconds
-	}
-	return DefaultIdleSeconds
-}
+const DefaultCoalesceSeconds int32 = 180
 
 // CoalesceWindow resolves a Task's event coalescing window: its own
 // override, then its Agent's default.

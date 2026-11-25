@@ -108,6 +108,7 @@ policy over existing servers, such as
 | `agent-operator-webhook` | Reads protocols, receivers, bindings and the Secret each receiver names; creates TokenReviews for ServiceAccount-token senders. |
 | `agent-devices` | Reads Devices and the Secrets named in `deviceBridge.secretNames`; writes Device status; creates TokenReviews and SubjectAccessReviews. |
 | `agent-mailbox` | Creates TokenReviews and SubjectAccessReviews. Only the Mailbox Pod's MCP container gets its token. |
+| `agent-builder` | Creates TokenReviews; gets Pods, Tasks and Agents; manages Pods, `pods/exec` and Secrets in the builds namespace; impersonates and mints tokens for ServiceAccounts in `builder.agentNamespaces`, acting only for the authenticated worker's own. Holds the zot cache credential. |
 | `agent-feeds` | Reads Feeds and FeedBindings, writes Feed status, holds `wake` on Tasks cluster-wide and creates TokenReviews. FeedBindings decide which Tasks it wakes. |
 | `agent-worker-<agent>` | Whatever the namespace administrator grants; [examples/](../examples/README.md) has three profiles. |
 
@@ -133,12 +134,11 @@ webhook signing key only authenticates deliveries; it is not an API token.
 | --- | --- | --- |
 | Model API keys | Reads the key to discover models, if `operator.credentialSecretNames` lists the Secret | Every key of its Agent's credential Secret, as environment variables |
 | Git provider tokens | Reads them to check repositories and assignment, likewise | The same; gh, tea and Git configuration in a memory-backed volume |
-| Kaniko push credential | Not used | Mounted into Kaniko builder Pods by Skaffold |
+| Registry push credential | Build service mints a one-hour token for the calling Agent's ServiceAccount, bound to the worker Pod, into a per-build Secret in the builds namespace | Never; Kaniko Pods in the builds namespace mount it |
 | Webhook signing keys | Not held; the webhook receiver reads them | Never |
-| RabbitMQ | Operator connection | A projected token that reads its ServiceAccount's queues and cannot publish |
 | Mailbox IMAP and SMTP | Not held | Never; mail goes through the Mailbox MCP server |
 | Device keys | Not held; the Device bridge reads them | Never; commands go through the Devices MCP server |
-| Kubernetes API token | Operator identity | Worker identity, when the Pod template mounts it |
+| Kubernetes API token | Operator identity; the build service impersonates the calling Agent's ServiceAccount to deploy | The Agent ServiceAccount, projected into the worker; its RBAC is the boundary |
 | MCP tokens | Verifies Agent MCP tokens | A projected, audience-bound token per server |
 | OIDC | Verifies user access tokens | Never |
 
@@ -183,17 +183,13 @@ Confine external credentials first, for example with a dedicated GitHub account
 whose permissions and branch protection forbid pushing to `main`. A stolen
 token can still be used within those grants. Known gaps:
 
-- **Workers can manage broker topology.** Developer RBAC allows `rabbitmq.com`
-  resources, so a worker in the broker's namespace can declare a topology
-  `User` or `Permission` against it. Deny that in admission or keep workers out
-  of that namespace.
 - **Labels and selectors are not confined.** A worker can label its Pods into
   another Service, or point a NetworkPolicy, Ingress or autoscaler at harness
   workloads.
 - **Reads are namespace-wide.** Admission does not see reads, so a developer
   worker can read every Pod spec, log and ConfigMap in its namespace.
-- **Tasks of one Agent share broker access.** A worker's token reaches every
-  queue of its ServiceAccount.
+- **Tasks of one Agent share an identity.** A worker's ServiceAccount, build
+  identity and operator MCP tools reach every other Task of its Agent.
 - **Agents may share Git credentials.** Separate review rights need a separate
   forge identity per Agent.
 - **Delivered credentials leave with the code.** Malicious code can copy model
@@ -209,7 +205,7 @@ Three Agents separated by trust level, in any of the namespace layouts above.
 | --- | --- | --- | --- |
 | Kubernetes access | Cluster-admin | Cluster-wide operational reads; build and deploy in its namespace | No ServiceAccount token |
 | GitHub access | Read reviewed `main` | Pull, push topic branches, manage issues, open PRs | Issues in selected support repositories |
-| Model | Local model through OpenCode | Claude or Codex | A cheaper Claude or Codex model |
+| Model | Local model through LiteLLM | Claude or a local model | A cheaper Claude model or a local model |
 | People reach it through | Dashboard, limited to DevOps by OIDC group | GitHub issues and PR reviews | Email, GitHub issues, Slack |
 | Events | Critical alerts | GitHub events, critical and warning alerts | GitHub issue events, external webhooks |
 | Main risk | Sensitive-data disclosure | Supply-chain attack and privilege escalation | Prompt injection |

@@ -163,6 +163,11 @@ spec:
               lastPolledAt:
                 format: date-time
                 type: string
+              pendingWakeAt:
+                description: PendingWakeAt is persisted with new items before bound
+                  Tasks are woken.
+                format: date-time
+                type: string
             type: object
         required:
         - spec

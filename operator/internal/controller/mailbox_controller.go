@@ -28,9 +28,8 @@ type MailboxReconciler struct {
 	Scheme           *runtime.Scheme
 	Image            string
 	ImagePullSecrets []corev1.LocalObjectReference
-	// AMQPURL is the broker address without credentials; the IMAP container
-	// logs in with a projected publisher token.
-	AMQPURL string
+	// IntakeURL receives authenticated mail metadata.
+	IntakeURL string
 }
 
 // MailboxServiceAccount runs Mailbox Pods. Namespace administrators bind it
@@ -42,13 +41,13 @@ func mailboxPodName(mailbox *agentsv1alpha1.Mailbox) string {
 	return agentsv1alpha1.MailboxResourceName(mailbox.Name)
 }
 
-func mailboxConfigHash(mailbox *agentsv1alpha1.Mailbox, image, amqpURL, caller string) string {
+func mailboxConfigHash(mailbox *agentsv1alpha1.Mailbox, image, intakeURL, caller string) string {
 	data, _ := json.Marshal(struct {
-		Spec    agentsv1alpha1.MailboxSpec
-		Image   string
-		AMQPURL string
-		Caller  string
-	}{mailbox.Spec, image, amqpURL, caller})
+		Spec      agentsv1alpha1.MailboxSpec
+		Image     string
+		IntakeURL string
+		Caller    string
+	}{mailbox.Spec, image, intakeURL, caller})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -58,8 +57,8 @@ func secretEnv(name, secret, key string) corev1.EnvVar {
 }
 
 func (r *MailboxReconciler) imapPod(mailbox *agentsv1alpha1.Mailbox) (*corev1.Pod, error) {
-	if r.Image == "" || r.AMQPURL == "" {
-		return nil, fmt.Errorf("mailbox image and RabbitMQ URL must be configured")
+	if r.Image == "" || r.IntakeURL == "" {
+		return nil, fmt.Errorf("mailbox image and intake URL must be configured")
 	}
 	config := mailbox.Spec.IMAP
 	if config == nil {
@@ -93,9 +92,8 @@ func (r *MailboxReconciler) imapPod(mailbox *agentsv1alpha1.Mailbox) (*corev1.Po
 		{Name: "MAIL_CURSOR_LAST_UID", Value: strconv.FormatInt(cursorUID, 10)},
 		secretEnv("IMAP_USERNAME", config.CredentialsSecretRef.Name, config.CredentialsSecretRef.UsernameKey),
 		secretEnv("IMAP_PASSWORD", config.CredentialsSecretRef.Name, config.CredentialsSecretRef.PasswordKey),
-		{Name: "AMQP_URL", Value: r.AMQPURL},
-		{Name: "AMQP_USER_ID", Value: agentsv1alpha1.ServiceAccountUser(mailbox.Namespace, MailboxServiceAccount)},
-		{Name: "AGENT_RABBITMQ_TOKEN_FILE", Value: "/var/run/agent-rabbitmq/token"},
+		{Name: "AGENT_INTAKE_URL", Value: r.IntakeURL},
+		{Name: "AGENT_INTAKE_TOKEN_FILE", Value: "/var/run/agent-intake/token"},
 	}
 	no := false
 	uid := int64(1000)
@@ -108,13 +106,13 @@ func (r *MailboxReconciler) imapPod(mailbox *agentsv1alpha1.Mailbox) (*corev1.Po
 		HostUsers:                    &no,
 		SecurityContext:              &corev1.PodSecurityContext{RunAsUser: &uid, RunAsGroup: &uid, RunAsNonRoot: boolPtr(true), SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
 		Containers: []corev1.Container{{Name: "imap", Image: r.Image, ImagePullPolicy: corev1.PullAlways, Env: env,
-			VolumeMounts:    []corev1.VolumeMount{{Name: "agent-rabbitmq-token", MountPath: "/var/run/agent-rabbitmq", ReadOnly: true}},
+			VolumeMounts:    []corev1.VolumeMount{{Name: "agent-intake-token", MountPath: "/var/run/agent-intake", ReadOnly: true}},
 			SecurityContext: &corev1.SecurityContext{AllowPrivilegeEscalation: &no, ReadOnlyRootFilesystem: boolPtr(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}},
 			Resources:       corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("64Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), corev1.ResourceMemory: resource.MustParse("256Mi")}},
 		}},
-		Volumes: []corev1.Volume{{Name: "agent-rabbitmq-token", VolumeSource: corev1.VolumeSource{
+		Volumes: []corev1.Volume{{Name: "agent-intake-token", VolumeSource: corev1.VolumeSource{
 			Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
-				Audience: agentsv1alpha1.RabbitMQPublisherAudience, ExpirationSeconds: int64Ptr(3600), Path: "token"}}}}}}},
+				Audience: agentsv1alpha1.ServiceAudience(r.IntakeURL), ExpirationSeconds: int64Ptr(3600), Path: "token"}}}}}}},
 	}}
 	if err := controllerutil.SetControllerReference(mailbox, pod, r.Scheme); err != nil {
 		return nil, err
@@ -230,7 +228,7 @@ func (r *MailboxReconciler) mailboxPod(mailbox *agentsv1alpha1.Mailbox, caller s
 	}
 	if pod != nil {
 		pulls := withImagePullSecrets(pod.Spec.ImagePullSecrets, r.ImagePullSecrets)
-		config := mailboxConfigHash(mailbox, r.Image, r.AMQPURL, caller)
+		config := mailboxConfigHash(mailbox, r.Image, r.IntakeURL, caller)
 		if len(pulls) > 0 {
 			data, _ := json.Marshal(struct {
 				Base        string

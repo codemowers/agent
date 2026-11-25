@@ -12,28 +12,22 @@ build:
   tagPolicy:
     inputDigest: {}
   artifacts:
-    - image: agent-worker
+    - image: agent
+      context: .
+      kaniko:
+        target: agent
+        # Layer cache beside the image, so unchanged toolchain layers are reused.
+        cache: {}
+    - image: agent-runner
       context: .
       kaniko:
         target: runner
-    - image: agent-webhook
-      context: webhook
-      kaniko: {}
-    - image: agent-operator
-      context: operator
-      kaniko: {}
-    - image: agent-devices
-      context: operator
-      kaniko:
-        dockerfile: devicebridge/Dockerfile
-    - image: agent-feeds
-      context: operator
-      kaniko:
-        dockerfile: feeds/Dockerfile
+        cache: {}
     - image: agent-mailbox
       context: .
       kaniko:
         target: mailbox
+        cache: {}
 manifests:
   helm:
     flags:
@@ -41,23 +35,29 @@ manifests:
         - --api-versions=codemowers.ai/v1alpha1/ClusterMCPServer
     releases:
       - name: agent-operator
+        namespace: codemowers-agent-system
         chartPath: chart
         skipBuildDependencies: true
         setValues:
           operator.host: dashboard
           webhook.host: webhook
-          rabbitmq.name: agent-events
           publicMCP.browser.namespace: agents
           publicMCP.browser.name: browser
           publicMCP.feeds: true
           feeds.enabled: true
           deviceBridge.enabled: true
           imageRepository: ""
+          builder.agentNamespaces: "{agents}"
+          builder.cacheSecretName: zot-registry-cluster-push-kaniko
         setValueTemplates:
           imagePullSecrets: '{{ printf "{%s}" (default "" .IMAGE_PULL_SECRETS) }}'
           operator.apiResource: "{{.AGENT_OPERATOR_API_RESOURCE}}"
           webhook.publicOrigin: "{{.AGENT_WEBHOOK_PUBLIC_ORIGIN}}"
           webhook.trustedProxies: "{{.AGENT_WEBHOOK_TRUSTED_PROXIES}}"
+          history.lokiURL: "{{.AGENT_HISTORY_LOKI_URL}}"
+          builder.registryHost: "{{.AGENT_BUILD_REGISTRY_HOST}}"
+          builder.cacheRepo: "{{.AGENT_BUILD_CACHE_REPO}}"
+          history.tenant: '{{ default "" .AGENT_HISTORY_LOKI_TENANT }}'
 
 # The operator reads worker and Mailbox images from ConfigMaps.
 resourceSelector:
@@ -84,22 +84,14 @@ profiles:
       tagPolicy:
         inputDigest: {}
       artifacts:
-        - image: agent-worker
+        - image: agent
+          context: .
+          docker:
+            target: agent
+        - image: agent-runner
           context: .
           docker:
             target: runner
-        - image: agent-webhook
-          context: webhook
-        - image: agent-operator
-          context: operator
-        - image: agent-devices
-          context: operator
-          docker:
-            dockerfile: devicebridge/Dockerfile
-        - image: agent-feeds
-          context: operator
-          docker:
-            dockerfile: feeds/Dockerfile
         - image: agent-mailbox
           context: .
           docker:

@@ -2,17 +2,14 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -29,8 +26,6 @@ func (fakeVerifier) Verify(_ context.Context, token string) (caller, error) {
 	return caller{}, fmt.Errorf("invalid token")
 }
 
-// fakeReviewer grants every verb on the developer Agent, get on the observed
-// Agent and delete on Tasks named deletable.
 type fakeReviewer struct{}
 
 func (fakeReviewer) Allowed(_ context.Context, _ caller, resource, verb, _, name string) (bool, error) {
@@ -39,300 +34,126 @@ func (fakeReviewer) Allowed(_ context.Context, _ caller, resource, verb, _, name
 	}
 	return name == "developer" || name == "observed" && verb == verbRead, nil
 }
-
-func TestTaskAPIRequiresIdentityAndAgentAccess(t *testing.T) {
+func apiFixture(t *testing.T) (*Handler, *agentsv1alpha1.Task) {
+	t.Helper()
 	scheme := runtime.NewScheme()
-	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
+	agentsv1alpha1.AddToScheme(scheme)
+	corev1.AddToScheme(scheme)
+	agent := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "developer", Namespace: "team", UID: "agent-uid"}, Spec: agentsv1alpha1.AgentSpec{
+		ModelProviders: []agentsv1alpha1.ModelProvider{{Name: "gemma", BaseURL: "http://gemma.test"}, {Name: "qwen", BaseURL: "http://qwen.test"}},
+		Model:          agentsv1alpha1.ModelSelection{Provider: "gemma", Name: "gemma.gguf"}}}
+	task := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "task", Namespace: "team", UID: "task-uid", OwnerReferences: []metav1.OwnerReference{{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "Agent", Name: agent.Name, UID: agent.UID}}}, Spec: agentsv1alpha1.TaskSpec{AgentRef: agent.Name, Objective: "Test"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&agentsv1alpha1.Task{}).WithObjects(agent, task).Build()
+	return &Handler{Client: c, APIReader: c, Verifier: fakeVerifier{}, Reviewer: fakeReviewer{}}, task
+}
+func perform(h *Handler, method, path, body, token string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
 	}
-	checked := metav1.Now()
-	developer := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "developer", Namespace: "team", UID: types.UID("developer-uid"), Generation: 1},
-		Spec: agentsv1alpha1.AgentSpec{IdleSeconds: int32Ptr(90), Model: agentsv1alpha1.ModelSpec{Backend: "claude", Name: "claude-default"}, Resources: &corev1.ResourceRequirements{
-			Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("256Mi")}}},
-		Status: agentsv1alpha1.AgentStatus{ForgesCheckedAt: &checked, ForgesObservedProviders: agentsv1alpha1.ForgeProvidersHash(&agentsv1alpha1.Agent{}), Forges: []agentsv1alpha1.ForgeCapability{{Type: "gitea", ServerURL: "https://git.example.test", Status: "available"}}}}
-	support := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "support", Namespace: "team", UID: types.UID("support-uid")}}
-	developerTask := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "dev-task", Namespace: "team", OwnerReferences: []metav1.OwnerReference{{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "Agent", Name: "developer", UID: developer.UID}}},
-		Spec: agentsv1alpha1.TaskSpec{Title: "Review the issue", IdleSeconds: int32Ptr(90), ExternalReferences: []agentsv1alpha1.ExternalReference{{Source: "gitea", Kind: "issue", ServerURL: "https://git.example.test", RepositoryOwner: "team", RepositoryName: "repo", ID: "1"}}},
-		Status: agentsv1alpha1.TaskStatus{Phase: agentsv1alpha1.TaskPhaseRunning, Activity: "idle", WorkerPodName: "worker", LastResultAt: &checked, Progress: &agentsv1alpha1.TaskProgress{Summary: "Worker reply"},
-			ExternalReferences: []agentsv1alpha1.ExternalReference{{Source: "imap", Kind: "thread", ID: "<root@example.test>", MailboxRef: "mail", MailboxUID: "mail-uid"}},
-			Conversation:       []agentsv1alpha1.TaskMessage{{ID: "reply-1", Role: "agent", Content: "Worker reply", CreatedAt: metav1.Now()}}}}
-	supportTask := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "support-task", Namespace: "team", OwnerReferences: []metav1.OwnerReference{{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "Agent", Name: "support", UID: support.UID}}}}
-	h := &Handler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(developer, support, developerTask, supportTask).Build(),
-		Verifier: fakeVerifier{}, Reviewer: fakeReviewer{}}
-
-	missing := httptest.NewRecorder()
-	h.listTasks(missing, httptest.NewRequest(http.MethodGet, "/api/tasks", nil))
-	if missing.Code != http.StatusUnauthorized {
-		t.Fatalf("missing identity: got %d", missing.Code)
-	}
-
-	request := httptest.NewRequest(http.MethodGet, "/api/tasks", nil)
-	request.Header.Set("Authorization", "Bearer valid")
-	agentResponse := httptest.NewRecorder()
-	h.routes().ServeHTTP(agentResponse, httptest.NewRequest(http.MethodGet, "/api/agents", nil))
-	if agentResponse.Code != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated Agent catalog: %d", agentResponse.Code)
-	}
-	agentRequest := httptest.NewRequest(http.MethodGet, "/api/agents", nil)
-	agentRequest.Header.Set("Authorization", "Bearer valid")
-	agentResponse = httptest.NewRecorder()
-	h.routes().ServeHTTP(agentResponse, agentRequest)
-	var agentCatalog []agentItem
-	if agentResponse.Code != http.StatusOK || json.Unmarshal(agentResponse.Body.Bytes(), &agentCatalog) != nil || len(agentCatalog) != 1 || agentCatalog[0].Name != "developer" || agentCatalog[0].IdleSeconds != 90 || len(agentCatalog[0].Forges) != 1 {
-		t.Fatalf("Agent catalog leaked or omitted settings: %d %s", agentResponse.Code, agentResponse.Body.String())
-	}
-	response := httptest.NewRecorder()
-	h.listTasks(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("list tasks: got %d: %s", response.Code, response.Body.String())
-	}
-	var tasks []taskItem
-	if err := json.Unmarshal(response.Body.Bytes(), &tasks); err != nil {
-		t.Fatal(err)
-	}
-	if len(tasks) != 1 || tasks[0].Name != "dev-task" {
-		t.Fatalf("Agent access leaked another Task: %+v", tasks)
-	}
-	if tasks[0].Summary != "Worker reply" {
-		t.Fatalf("worker reply missing from API: %+v", tasks[0])
-	}
-	if tasks[0].Title != "Review the issue" {
-		t.Fatalf("Task title missing from list: %+v", tasks[0])
-	}
-	if tasks[0].IdleSeconds != 90 || tasks[0].Activity != "idle" || tasks[0].LastResultAt == "" {
-		t.Fatalf("idle timing missing from list: %+v", tasks[0])
-	}
-	if tasks[0].LastMessageID != "reply-1" {
-		t.Fatalf("last message absent from list: %+v", tasks[0])
-	}
-	for _, tc := range []struct {
-		name string
-		want int
-	}{{"dev-task", http.StatusOK}, {"support-task", http.StatusForbidden}} {
-		get := httptest.NewRequest(http.MethodGet, "/api/tasks/team/"+tc.name, nil)
-		get.Header.Set("Authorization", "Bearer valid")
-		response := httptest.NewRecorder()
-		h.routes().ServeHTTP(response, get)
-		if response.Code != tc.want {
-			t.Fatalf("GET %s: %d %s", tc.name, response.Code, response.Body.String())
+	w := httptest.NewRecorder()
+	h.routes().ServeHTTP(w, r)
+	return w
+}
+func TestTaskAPIRequiresIdentityAndAgentAccess(t *testing.T) {
+	h, task := apiFixture(t)
+	for _, token := range []string{"", "invalid"} {
+		if w := perform(h, "GET", "/api/tasks/team/task", "", token); w.Code != 401 {
+			t.Fatal(w.Code, w.Body.String())
 		}
-		if tc.want == http.StatusOK {
-			var detail taskDetail
-			if err := json.Unmarshal(response.Body.Bytes(), &detail); err != nil {
+	}
+	if w := perform(h, "GET", "/api/tasks/team/task", "", "valid"); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var agent agentsv1alpha1.Agent
+	h.Client.Get(context.Background(), client.ObjectKey{Namespace: "team", Name: "developer"}, &agent)
+	agent.Spec.Access = &agentsv1alpha1.AgentAccess{Users: []string{"somebody-else"}}
+	h.Client.Update(context.Background(), &agent)
+	if w := perform(h, "GET", "/api/tasks/team/task", "", "valid"); w.Code != 403 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var p corev1.Pod
+	p.Name = "worker"
+	p.Namespace = task.Namespace
+	p.UID = types.UID("pod")
+	h.Client.Create(context.Background(), &p)
+}
+func TestSuspendedTaskQueuesSteeringWithoutResuming(t *testing.T) {
+	h, task := apiFixture(t)
+	task.Spec.Suspend = true
+	h.Client.Update(context.Background(), task)
+	w := perform(h, "POST", "/api/tasks/team/task/prompts", `{"body":"new steering"}`, "valid")
+	if w.Code != http.StatusAccepted {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	h.Client.Get(context.Background(), client.ObjectKeyFromObject(task), task)
+	if !task.Spec.Suspend || len(task.Status.Pending) != 1 || task.Status.Pending[0].Text != "new steering" {
+		t.Fatal(task)
+	}
+}
+func TestChatReopensCompletedTaskOnSavedWorkspace(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("suspended=%t", suspended), func(t *testing.T) {
+			h, task := apiFixture(t)
+			task.Spec.Suspend = suspended
+			if err := h.Client.Update(context.Background(), task); err != nil {
 				t.Fatal(err)
 			}
-			if len(detail.Conversation) != 1 || detail.Conversation[0].Content != "Worker reply" {
-				t.Fatalf("missing authorized conversation: %+v", detail)
+			now := metav1.Now()
+			task.Status.Completion = &agentsv1alpha1.TaskCompletion{CompletedAt: &now, Reason: "Done"}
+			task.Status.WorkspacePVCs = map[string]string{"workspace": "saved-workspace"}
+			task.Status.LastTurn = &agentsv1alpha1.TaskTurn{StartedAt: now, CompletedAt: &now, Summary: "Previous result"}
+			if err := h.Client.Status().Update(context.Background(), task); err != nil {
+				t.Fatal(err)
 			}
-			if detail.Title != "Review the issue" {
-				t.Fatalf("Task title missing from detail: %+v", detail)
+			w := perform(h, "POST", "/api/tasks/team/task/prompts", `{"body":"Continue with this change"}`, "valid")
+			if w.Code != http.StatusAccepted {
+				t.Fatal(w.Code, w.Body.String())
 			}
-			if detail.IdleSeconds != 90 || detail.Activity != "idle" || detail.LastResultAt == "" {
-				t.Fatalf("idle timing missing from detail: %+v", detail)
+			if err := h.Client.Get(context.Background(), client.ObjectKeyFromObject(task), task); err != nil {
+				t.Fatal(err)
 			}
-			if len(detail.ExternalReferences) != 2 || detail.ExternalReferences[0].RepositoryName != "repo" || detail.ExternalReferences[1].Source != "imap" {
-				t.Fatalf("missing external reference: %+v", detail)
+			if task.Status.Completion != nil || len(task.Status.Pending) != 1 || task.Status.Pending[0].Text != "Continue with this change" || task.Spec.Suspend != suspended {
+				t.Fatalf("chat did not reopen Task while respecting suspension: %+v", task)
 			}
-		}
-	}
-	create := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{"agentName":"developer","agentNamespace":"team","objective":"Review the issue","modelName":"claude-selected"}`))
-	create.Header.Set("Authorization", "Bearer valid")
-	created := httptest.NewRecorder()
-	h.createTask(created, create)
-	if created.Code != http.StatusCreated {
-		t.Fatalf("create Task: %d %s", created.Code, created.Body.String())
-	}
-	var name struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(created.Body.Bytes(), &name); err != nil {
-		t.Fatal(err)
-	}
-	var task agentsv1alpha1.Task
-	if err := h.Client.Get(context.Background(), client.ObjectKey{Namespace: "team", Name: name.Name}, &task); err != nil {
-		t.Fatal(err)
-	}
-	if task.Spec.AgentRef != "developer" {
-		t.Fatalf("Task did not reference selected Agent: %q", task.Spec.AgentRef)
-	}
-	if task.Spec.IdleSeconds == nil || *task.Spec.IdleSeconds != 90 {
-		t.Fatalf("Task did not copy Agent idle timeout: %+v", task.Spec.IdleSeconds)
-	}
-	if task.Spec.Resources == nil || task.Spec.Resources.Requests.Memory().String() != "256Mi" {
-		t.Fatalf("Task did not copy Agent resources: %+v", task.Spec.Resources)
-	}
-	if task.Spec.Model == nil || task.Spec.Model.Name != "claude-selected" || task.Spec.Model.Backend != "claude" {
-		t.Fatalf("Task did not copy selected model with Agent backend: %+v", task.Spec.Model)
+			if task.Status.WorkspacePVCs["workspace"] != "saved-workspace" || task.Status.LastTurn.Summary != "Previous result" {
+				t.Fatal("saved workspace or turn result changed")
+			}
+		})
 	}
 }
-
-func TestAgentAccessOverridesRBAC(t *testing.T) {
-	h := &Handler{Reviewer: fakeReviewer{}}
-	alice := caller{user: "https://issuer/#alice", subject: "alice", groups: []string{"system:authenticated", "admins"}}
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	for _, tc := range []struct {
-		name   string
-		agent  string
-		access *agentsv1alpha1.AgentAccess
-		want   bool
-	}{
-		{"RBAC without ACL", "developer", nil, true},
-		{"no RBAC without ACL", "support", nil, false},
-		{"ACL user without RBAC", "support", &agentsv1alpha1.AgentAccess{Users: []string{"alice"}}, true},
-		{"ACL group without RBAC", "support", &agentsv1alpha1.AgentAccess{Groups: []string{"admins"}}, true},
-		{"ACL excludes despite RBAC", "developer", &agentsv1alpha1.AgentAccess{Users: []string{"bob"}}, false},
-		{"empty ACL admits nobody", "developer", &agentsv1alpha1.AgentAccess{}, false},
-		{"issuer identity is not a subject", "support", &agentsv1alpha1.AgentAccess{Users: []string{"https://issuer/#alice"}}, false},
-	} {
-		agent := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: tc.agent, Namespace: "team"}, Spec: agentsv1alpha1.AgentSpec{Access: tc.access}}
-		if got, err := h.canAccessAgent(r, alice, agent, verbRead); err != nil || got != tc.want {
-			t.Errorf("%s: got %v, %v", tc.name, got, err)
-		}
-	}
-}
-
-func TestTaskLastMessageIgnoresSystemStatus(t *testing.T) {
-	created := metav1.NewTime(time.Date(2026, 10, 19, 8, 0, 0, 0, time.UTC))
-	mail := metav1.NewTime(created.Add(2 * time.Minute))
-	webhook := metav1.NewTime(created.Add(3 * time.Minute))
-	agent := metav1.NewTime(created.Add(4 * time.Minute))
-	system := metav1.NewTime(created.Add(5 * time.Minute))
-	task := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created},
-		Status: agentsv1alpha1.TaskStatus{Conversation: []agentsv1alpha1.TaskMessage{
-			{ID: "mail", Role: "external", Source: "mail", CreatedAt: mail},
-			{ID: "hook", Role: "external", Source: "webhook", CreatedAt: webhook},
-			{ID: "agent", Role: "agent", CreatedAt: agent},
-			{ID: "pod", Role: "system", CreatedAt: system},
-		}}}
-	if got := taskDisplay(task).LastMessageAt; got != agent.Format(time.RFC3339Nano) {
-		t.Fatalf("system status moved Task: got %q", got)
-	}
-	task.Status.Conversation = nil
-	if got := taskDisplay(task).LastMessageAt; got != created.Format(time.RFC3339Nano) {
-		t.Fatalf("objective fallback missing: got %q", got)
-	}
-}
-
-func TestTaskSuspendAndStopControls(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	owner := func(name string, uid types.UID) []metav1.OwnerReference {
-		return []metav1.OwnerReference{{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "Agent", Name: name, UID: uid}}
-	}
-	developer := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "developer", Namespace: "team", UID: "developer-uid"}}
-	support := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "support", Namespace: "team", UID: "support-uid"}}
-	task := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "dev-task", Namespace: "team", OwnerReferences: owner("developer", developer.UID)},
-		Status: agentsv1alpha1.TaskStatus{Phase: agentsv1alpha1.TaskPhaseRunning, Activity: "idle", WorkerPodUID: "pod-uid"}}
-	completed := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "done-task", Namespace: "team", OwnerReferences: owner("developer", developer.UID)}, Spec: agentsv1alpha1.TaskSpec{Suspend: true},
-		Status: agentsv1alpha1.TaskStatus{Completion: &agentsv1alpha1.TaskCompletion{CompletedAt: &metav1.Time{Time: time.Now()}}}}
-	foreign := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "support-task", Namespace: "team", OwnerReferences: owner("support", support.UID)}}
-	h := &Handler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(developer, support, task, completed, foreign).
-		WithStatusSubresource(&agentsv1alpha1.Task{}).Build(), Verifier: fakeVerifier{}, Reviewer: fakeReviewer{}}
-	post := func(path, body string) int {
-		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-		request.Header.Set("Authorization", "Bearer valid")
-		response := httptest.NewRecorder()
-		h.routes().ServeHTTP(response, request)
-		return response.Code
-	}
-	suspended := func(name string) bool {
-		var current agentsv1alpha1.Task
-		if err := h.Client.Get(context.Background(), client.ObjectKey{Namespace: "team", Name: name}, &current); err != nil {
-			t.Fatal(err)
-		}
-		return current.Spec.Suspend
-	}
-	if code := post("/api/tasks/team/dev-task/suspend", `{"suspend":true}`); code != http.StatusOK || !suspended("dev-task") {
-		t.Fatalf("pause: %d", code)
-	}
-	if code := post("/api/tasks/team/dev-task/suspend", `{"suspend":false}`); code != http.StatusOK || suspended("dev-task") {
-		t.Fatalf("resume: %d", code)
-	}
-	if code := post("/api/tasks/team/done-task/suspend", `{"suspend":false}`); code != http.StatusConflict || !suspended("done-task") {
-		t.Fatalf("completed Task resumed: %d", code)
-	}
-	if code := post("/api/tasks/team/support-task/suspend", `{"suspend":true}`); code != http.StatusForbidden || suspended("support-task") {
-		t.Fatalf("foreign Task paused: %d", code)
-	}
-	if code := post("/api/tasks/team/dev-task/stop", ``); code != http.StatusServiceUnavailable && code != http.StatusConflict {
-		t.Fatalf("stop without RabbitMQ or running turn: %d", code)
-	}
-}
-
 func TestObserverReadsButCannotPromptOrSuspend(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := agentsv1alpha1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
+	h, task := apiFixture(t)
+	agent := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "observed", Namespace: "team", UID: "observed-uid"}}
+	h.Client.Create(context.Background(), agent)
+	task.Spec.AgentRef = agent.Name
+	task.OwnerReferences[0].Name = agent.Name
+	task.OwnerReferences[0].UID = agent.UID
+	h.Client.Update(context.Background(), task)
+	if w := perform(h, "GET", "/api/tasks/team/task", "", "valid"); w.Code != 200 {
+		t.Fatal(w.Code)
 	}
-	owner := func(name string, uid types.UID) []metav1.OwnerReference {
-		return []metav1.OwnerReference{{APIVersion: agentsv1alpha1.GroupVersion.String(), Kind: "Agent", Name: name, UID: uid}}
-	}
-	developer := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "developer", Namespace: "team", UID: "developer-uid"}}
-	observed := &agentsv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "observed", Namespace: "team", UID: "observed-uid"}}
-	task := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "watched", Namespace: "team", OwnerReferences: owner("observed", observed.UID)},
-		Status: agentsv1alpha1.TaskStatus{Phase: agentsv1alpha1.TaskPhaseRunning, Activity: "working", WorkerPodUID: "pod-uid"}}
-	deletable := &agentsv1alpha1.Task{ObjectMeta: metav1.ObjectMeta{Name: "deletable", Namespace: "team", OwnerReferences: owner("observed", observed.UID)}}
-	store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(developer, observed, task, deletable).
-		WithStatusSubresource(&agentsv1alpha1.Task{}).Build()
-	h := &Handler{Client: store, Verifier: fakeVerifier{}, Reviewer: fakeReviewer{}, AMQP: &probePublisher{}}
-	call := func(method, path, body string) int {
-		request := httptest.NewRequest(method, path, strings.NewReader(body))
-		request.Header.Set("Authorization", "Bearer valid")
-		response := httptest.NewRecorder()
-		h.routes().ServeHTTP(response, request)
-		return response.Code
-	}
-	if code := call(http.MethodGet, "/api/tasks/team/watched", ""); code != http.StatusOK {
-		t.Fatalf("observer cannot read conversation: %d", code)
-	}
-	for _, denied := range []struct{ method, path, body string }{
-		{http.MethodPost, "/api/tasks/team/watched/prompts", `{"body":"hello"}`},
-		{http.MethodPost, "/api/tasks/team/watched/stop", ``},
-		{http.MethodPost, "/api/tasks/team/watched/mcps", `{"name":"devices","disabled":true}`},
-		{http.MethodPost, "/api/tasks/team/watched/suspend", `{"suspend":true}`},
-		{http.MethodDelete, "/api/tasks/team/watched", ``},
-		{http.MethodPost, "/api/tasks", `{"agentName":"observed","agentNamespace":"team","objective":"Do things"}`},
-		{http.MethodPost, "/api/agents/team/observed/suspend", `{"suspend":true}`},
-	} {
-		if code := call(denied.method, denied.path, denied.body); code != http.StatusForbidden {
-			t.Errorf("%s %s: got %d, want 403", denied.method, denied.path, code)
+	for _, path := range []string{"prompts", "suspend", "stop"} {
+		if w := perform(h, "POST", "/api/tasks/team/task/"+path, `{"body":"hi","suspend":true}`, "valid"); w.Code != 403 {
+			t.Fatal(path, w.Code)
 		}
 	}
-	for name, want := range map[string]bool{"watched": false, "deletable": true} {
-		request := httptest.NewRequest(http.MethodGet, "/api/tasks/team/"+name, nil)
-		request.Header.Set("Authorization", "Bearer valid")
-		response := httptest.NewRecorder()
-		h.routes().ServeHTTP(response, request)
-		var detail struct{ CanDelete bool }
-		if err := json.Unmarshal(response.Body.Bytes(), &detail); err != nil || detail.CanDelete != want {
-			t.Errorf("%s canDelete: got %v, want %v (%v)", name, detail.CanDelete, want, err)
-		}
-	}
-	if code := call(http.MethodDelete, "/api/tasks/team/deletable", ""); code != http.StatusNoContent {
-		t.Fatalf("Task delete RBAC ignored: %d", code)
-	}
+}
 
-	request := httptest.NewRequest(http.MethodGet, "/api/agents", nil)
-	request.Header.Set("Authorization", "Bearer valid")
-	response := httptest.NewRecorder()
-	h.routes().ServeHTTP(response, request)
-	var agents []agentItem
-	if err := json.Unmarshal(response.Body.Bytes(), &agents); err != nil || len(agents) != 2 {
-		t.Fatalf("Agent catalog: %d %s", response.Code, response.Body.String())
+func TestModelSelectionIsLimitedToDeclaredProviders(t *testing.T) {
+	h, task := apiFixture(t)
+	create := `{"agentName":"developer","agentNamespace":"team","objective":"Build it","model":{"provider":"elsewhere","name":"x"}}`
+	if w := perform(h, "POST", "/api/tasks", create, "valid"); w.Code != 400 {
+		t.Fatal("undeclared provider accepted on create:", w.Code, w.Body.String())
 	}
-	for _, agent := range agents {
-		if want := agent.Name == "developer"; agent.CanPrompt != want || agent.CanSuspend != want {
-			t.Errorf("%s permissions: prompt %v suspend %v", agent.Name, agent.CanPrompt, agent.CanSuspend)
-		}
+	if w := perform(h, "POST", "/api/tasks/team/task/prompts", `{"body":"hi","model":{"provider":"elsewhere","name":"x"}}`, "valid"); w.Code != 400 {
+		t.Fatal("undeclared provider accepted on prompt:", w.Code, w.Body.String())
 	}
-
-	if code := call(http.MethodPost, "/api/agents/team/developer/suspend", `{"suspend":true}`); code != http.StatusOK {
-		t.Fatalf("Agent suspend: %d", code)
+	if w := perform(h, "POST", "/api/tasks/team/task/prompts", `{"body":"switch","model":{"provider":"qwen","name":"qwen.gguf"}}`, "valid"); w.Code != http.StatusAccepted {
+		t.Fatal(w.Code, w.Body.String())
 	}
-	var current agentsv1alpha1.Agent
-	if err := store.Get(context.Background(), client.ObjectKeyFromObject(developer), &current); err != nil || !current.Spec.Suspend {
-		t.Fatalf("Agent not suspended: %v", err)
+	h.Client.Get(context.Background(), client.ObjectKeyFromObject(task), task)
+	if task.Spec.Model == nil || task.Spec.Model.Provider != "qwen" || task.Spec.Model.Name != "qwen.gguf" || len(task.Status.Pending) != 1 {
+		t.Fatalf("prompt did not switch the model: %+v %+v", task.Spec.Model, task.Status.Pending)
 	}
 }

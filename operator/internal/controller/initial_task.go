@@ -17,7 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/util/retry"
+
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -26,7 +26,7 @@ import (
 // specific TaskPolicy of the Agent allows it. An event alone cannot choose a
 // repository, Agent credential, or assignee. A suspended Agent's Tasks are
 // still created; the reconciler starts no worker for them.
-func (c *EventConsumer) createTaskByPolicy(ctx context.Context, agent *agentsv1alpha1.Agent, ev intakeEvent) (bool, error) {
+func (c *Intake) createTaskByPolicy(ctx context.Context, agent *agentsv1alpha1.Agent, ev intakeEvent) (bool, error) {
 	var policies agentsv1alpha1.TaskPolicyList
 	if err := c.APIReader.List(ctx, &policies, client.InNamespace(ev.Namespace)); err != nil {
 		return false, err
@@ -54,10 +54,7 @@ func (c *EventConsumer) createTaskByPolicy(ctx context.Context, agent *agentsv1a
 		logger.Info("ambiguous TaskPolicy, not creating a Task")
 		return false, nil
 	}
-	source := ev.URL
-	if source == "" {
-		source = ev.Key
-	}
+	source := ev.Key
 	task := &agentsv1alpha1.Task{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: agentsv1alpha1.TaskNameForKey(agent.UID, ev.Key), Namespace: ev.Namespace,
@@ -69,8 +66,7 @@ func (c *EventConsumer) createTaskByPolicy(ctx context.Context, agent *agentsv1a
 		},
 		Spec: agentsv1alpha1.TaskSpec{
 			AgentRef:    agent.Name,
-			Objective:   fmt.Sprintf("%s: %s. Read the latest updates and decide what to do next.", ev.Text, source),
-			IdleSeconds: int32Ptr(agentsv1alpha1.AgentIdleSeconds(agent)),
+			Objective:   fmt.Sprintf("Read the latest activity at %s and respond there.", source),
 			Resources:   agentsv1alpha1.AgentWorkerResources(agent),
 			RoutingKeys: []string{ev.Key},
 			// The policy's workflow may need its own window.
@@ -97,25 +93,7 @@ func (c *EventConsumer) createTaskByPolicy(ctx context.Context, agent *agentsv1a
 	if err := c.Client.Create(ctx, task); err != nil && !apierrors.IsAlreadyExists(err) {
 		return false, fmt.Errorf("create policy Task: %w", err)
 	}
-	// Status cannot be set on creation. The cache does not hold the new Task
-	// yet, so it is read back from the API server; a failed write would let
-	// the redelivered event wake the Task on top of its objective.
-	return true, retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current agentsv1alpha1.Task
-		if err := c.APIReader.Get(ctx, client.ObjectKeyFromObject(task), &current); err != nil {
-			return err
-		}
-		if current.Status.Events.InitialDeliveryID != "" || !ownedByAgent(&current, agent.Name, agent.UID) {
-			return nil
-		}
-		current.Status.Events.InitialDeliveryID = ev.Receipt
-		if window := agentsv1alpha1.CoalesceWindow(&current, agent); window > 0 {
-			// Other bindings' notifications of the creating event do not wake.
-			current.Status.Events.Windows = map[string]agentsv1alpha1.EventWindow{
-				ev.Key: {Binding: ev.Binding, Until: metav1.NewTime(time.Now().Add(window))}}
-		}
-		return c.Client.Status().Update(ctx, &current)
-	})
+	return true, nil
 }
 
 type forgeAccount struct {
@@ -132,7 +110,7 @@ type forgeItem struct {
 // verifyForgeAssignment reads a key of the form
 // https://<forge>/<owner>/<repo>/issues/<number> and checks with the Agent's
 // own credential that the issue or pull request is open and assigned to it.
-func (c *EventConsumer) verifyForgeAssignment(ctx context.Context, agent *agentsv1alpha1.Agent, key string) (forgeItem, bool, error) {
+func (c *Intake) verifyForgeAssignment(ctx context.Context, agent *agentsv1alpha1.Agent, key string) (forgeItem, bool, error) {
 	parsed, err := url.Parse(key)
 	if err != nil || parsed.Scheme != "https" {
 		return forgeItem{}, false, nil

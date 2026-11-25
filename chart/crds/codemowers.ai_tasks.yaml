@@ -24,7 +24,7 @@ spec:
       name: Reason
       type: string
     - jsonPath: .status.workerPodName
-      name: Worker
+      name: Pod
       type: string
     - jsonPath: .spec.suspend
       name: Suspended
@@ -36,8 +36,8 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          Task tracks one unit of work. It is owned by an Agent CR. Deleting a Task
-          cascades to its worker Pod and workspace PVC via ownerReferences.
+          Task is one unit of work of an Agent. Each turn runs in its own Pod on the
+          Task's workspace PVC; deleting the Task deletes both.
         properties:
           apiVersion:
             description: |-
@@ -69,8 +69,8 @@ spec:
                   rule: self == oldSelf
               coalesceSeconds:
                 description: |-
-                  CoalesceSeconds overrides the Agent's event coalescing window for this
-                  Task, such as a longer one for an alert fallback Task.
+                  CoalesceSeconds overrides the Agent's minimum time between event-started
+                  turns, such as a longer one for an alert fallback Task.
                 format: int32
                 maximum: 86400
                 minimum: 0
@@ -93,11 +93,22 @@ spec:
                 required:
                 - milestone
                 type: object
+              controls:
+                description: |-
+                  Controls names the switches that are on for this Task, such as test,
+                  build and deploy; a control not listed is off. Objectives say what each
+                  control governs; workers read the current list through get_task.
+                items:
+                  maxLength: 32
+                  pattern: ^[a-z][a-z0-9-]*$
+                  type: string
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: set
               disabledMCPs:
                 description: |-
-                  DisabledMCPs names MCP endpoints left out of the worker's CLI
-                  configuration. Changes reach a running worker before its next turn.
-                  The agent_operator endpoint cannot be disabled.
+                  DisabledMCPs names MCP endpoints left out of the next turns. The
+                  agent_operator endpoint cannot be disabled.
                 items:
                   maxLength: 64
                   pattern: ^[a-zA-Z0-9_-]+$
@@ -118,18 +129,23 @@ spec:
                     id:
                       description: |-
                         ID is an issue/PR number, Slack thread_ts, Alertmanager fingerprint,
-                        or the RFC Message-ID at the root of an IMAP thread.
+                        or the RFC Message-ID at the root of an IMAP thread; empty for a
+                        repository.
                       type: string
                     imapThreadId:
                       description: IMAPThreadID is the optional server-assigned OBJECTID
                         or Gmail thread ID.
                       type: string
                     kind:
+                      description: |-
+                        Kind repository gives the Task a repository for context and checkout
+                        without a specific issue or thread.
                       enum:
                       - issue
                       - pull_request
                       - thread
                       - alert
+                      - repository
                       type: string
                     mailboxRef:
                       type: string
@@ -152,64 +168,82 @@ spec:
                     workspaceId:
                       type: string
                   required:
-                  - id
                   - kind
                   - source
                   type: object
+                  x-kubernetes-validations:
+                  - message: repository references name an owner and repository; other
+                      kinds need an id
+                    rule: 'self.kind == ''repository'' ? has(self.repositoryOwner)
+                      && has(self.repositoryName) : has(self.id) && size(self.id)
+                      > 0'
                 type: array
-              idleSeconds:
-                description: |-
-                  IdleSeconds is the Task's copied or overridden worker idle timeout.
-                  A change replaces the current worker Pod after it terminates.
-                format: int32
-                maximum: 86400
-                minimum: 0
-                type: integer
               model:
-                description: Model overrides the Agent's default model for this Task.
+                description: |-
+                  Model overrides the Agent's default model from the next turn on. Its
+                  provider must be one the Agent declares.
                 properties:
-                  backend:
-                    description: Backend is claude, codex or opencode.
+                  chatTemplateKwargs:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      ChatTemplateKwargs are sent as chat_template_kwargs, the variables a
+                      llama.cpp chat template reads, such as reasoning_effort or
+                      enable_thinking. "true" and "false" are sent as booleans. The Claude API
+                      rejects the field, so set it only for template-driven servers.
+                    maxProperties: 8
+                    type: object
+                    x-kubernetes-validations:
+                    - message: chat template variables are snake_case names with values
+                        of at most 64 characters
+                      rule: self.all(k, k.matches('^[a-z_][a-z0-9_]{0,63}$') && size(self[k])
+                        <= 64)
+                  contextTokens:
+                    description: |-
+                      ContextTokens is the request context size that triggers compaction.
+                      Unset, the worker uses AGENT_CONTEXT_TOKENS or 60% of discovered model
+                      capacity, falling back to 200000 for the Claude API and 64000 otherwise.
+                      The threshold is capped to reserve response space within model capacity.
+                    format: int32
+                    maximum: 2000000
+                    minimum: 8000
+                    type: integer
+                  effort:
+                    description: |-
+                      Effort is sent as output_config.effort, the Messages API reasoning
+                      effort. Servers that do not read it ignore it.
                     enum:
-                    - claude
-                    - codex
-                    - opencode
-                    type: string
-                  baseURL:
-                    description: |-
-                      BaseURL is the OpenAI-compatible API, ending in /v1, that the opencode
-                      backend calls, such as a llama.cpp server.
-                    maxLength: 2048
-                    pattern: ^https?://[^/?#@]+(/[^?#]*)?$
-                    type: string
-                  credentialKeyRef:
-                    description: |-
-                      CredentialKeyRef selects another key of the Agent's credential Secret
-                      than the backend's default: ANTHROPIC_API_KEY, OPENAI_API_KEY or
-                      AGENT_MODEL_API_KEY.
-                    maxLength: 128
-                    pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+                    - low
+                    - medium
+                    - high
+                    - xhigh
+                    - max
                     type: string
                   name:
-                    description: Name is the provider model identifier. Empty uses
-                      the CLI default.
+                    description: Name is the model identifier the provider serves.
                     maxLength: 200
+                    minLength: 1
+                    pattern: ^[^\x00-\x20\x7f]+$
+                    type: string
+                  provider:
+                    description: Provider names an entry of the Agent's modelProviders.
+                    maxLength: 63
+                    minLength: 1
                     type: string
                 required:
-                - backend
+                - name
+                - provider
                 type: object
-                x-kubernetes-validations:
-                - message: opencode requires baseURL and name; other backends take
-                    no baseURL
-                  rule: 'self.backend == ''opencode'' ? has(self.baseURL) && has(self.name)
-                    : !has(self.baseURL)'
               objective:
                 description: Objective is the human-readable goal for the worker.
+                maxLength: 16384
                 type: string
+                x-kubernetes-validations:
+                - message: objective must fit in 16384 UTF-8 bytes
+                  rule: size(bytes(self)) <= 16384
               resources:
-                description: |-
-                  Resources is the Task's copied or overridden worker requests and limits.
-                  Changes replace the current worker Pod.
+                description: Resources is the Task's copied or overridden worker requests
+                  and limits.
                 properties:
                   claims:
                     description: |-
@@ -280,8 +314,7 @@ spec:
                 x-kubernetes-list-type: set
               suspend:
                 default: false
-                description: Suspend stops the current worker and prevents a new one
-                  from starting.
+                description: Suspend stops the current turn and prevents new ones.
                 type: boolean
               title:
                 description: |-
@@ -295,15 +328,12 @@ spec:
             type: object
           status:
             properties:
-              activity:
-                description: Activity is reported by the current worker and reconciled
-                  on Pod exit.
-                enum:
-                - starting
-                - working
-                - idle
-                - stopped
-                type: string
+              compactions:
+                description: Compactions totals the session summaries of every reported
+                  turn.
+                format: int64
+                minimum: 0
+                type: integer
               completion:
                 description: Completion is set when the worker or a closing forge
                   event completes the Task.
@@ -377,156 +407,6 @@ spec:
                   - type
                   type: object
                 type: array
-              conversation:
-                items:
-                  description: TaskMessage is one bounded, displayable turn in a Task
-                    conversation.
-                  properties:
-                    actor:
-                      type: string
-                    backend:
-                      enum:
-                      - claude
-                      - codex
-                      - opencode
-                      type: string
-                    content:
-                      maxLength: 8000
-                      type: string
-                    createdAt:
-                      format: date-time
-                      type: string
-                    deliveryState:
-                      description: DeliveryState is queued until the worker starts
-                        the turn containing this input.
-                      enum:
-                      - queued
-                      - delivered
-                      type: string
-                    id:
-                      type: string
-                    metrics:
-                      description: TurnMetrics contains measurements for one completed
-                        CLI turn.
-                      properties:
-                        apiDurationMs:
-                          format: int64
-                          minimum: 0
-                          type: integer
-                        cacheReadTokens:
-                          format: int64
-                          minimum: 0
-                          type: integer
-                        cacheWriteTokens:
-                          format: int64
-                          minimum: 0
-                          type: integer
-                        contextTokens:
-                          description: |-
-                            ContextTokens is the latest model request's input including cached tokens,
-                            rather than cumulative input usage across the turn.
-                          format: int64
-                          maximum: 1000000000000
-                          minimum: 0
-                          type: integer
-                        durationMs:
-                          format: int64
-                          minimum: 0
-                          type: integer
-                        inputTokens:
-                          format: int64
-                          minimum: 0
-                          type: integer
-                        outputTokens:
-                          format: int64
-                          minimum: 0
-                          type: integer
-                        promptBytes:
-                          description: PromptBytes is the initial CLI prompt size,
-                            not a token estimate.
-                          format: int64
-                          maximum: 1000000000000
-                          minimum: 0
-                          type: integer
-                      type: object
-                    model:
-                      maxLength: 200
-                      type: string
-                    partial:
-                      description: Partial identifies a checkpoint replaced by the
-                        final result of the same turn.
-                      type: boolean
-                    role:
-                      enum:
-                      - user
-                      - agent
-                      - external
-                      - system
-                      type: string
-                    source:
-                      type: string
-                    url:
-                      format: uri
-                      maxLength: 2048
-                      type: string
-                  required:
-                  - content
-                  - createdAt
-                  - id
-                  - role
-                  type: object
-                maxItems: 64
-                type: array
-              deliveredMessageIds:
-                description: DeliveredMessageIDs preserves bounded input receipts
-                  across publish/status races.
-                items:
-                  maxLength: 160
-                  type: string
-                maxItems: 128
-                type: array
-              events:
-                description: Events is the operator's intake bookkeeping for routed
-                  events.
-                properties:
-                  initialDeliveryID:
-                    description: InitialDeliveryID is the receipt of the event that
-                      created the Task.
-                    type: string
-                  receipts:
-                    description: Receipts holds the latest accepted delivery receipts,
-                      newest last.
-                    items:
-                      type: string
-                    maxItems: 128
-                    type: array
-                  wakePending:
-                    description: WakePending asks the reconciler to start a worker
-                      for queued messages.
-                    type: boolean
-                  windows:
-                    additionalProperties:
-                      description: EventWindow follows the first event on a routing
-                        key.
-                      properties:
-                        binding:
-                          description: Binding is the UID of the binding whose event
-                            opened the window.
-                          type: string
-                        trailing:
-                          description: Trailing is set when the same binding delivered
-                            more events.
-                          type: boolean
-                        until:
-                          format: date-time
-                          type: string
-                      required:
-                      - until
-                      type: object
-                    description: Windows maps routing keys to their open coalescing
-                      windows.
-                    type: object
-                type: object
               externalReferences:
                 description: ExternalReferences are source links collected after Task
                   creation.
@@ -539,18 +419,23 @@ spec:
                     id:
                       description: |-
                         ID is an issue/PR number, Slack thread_ts, Alertmanager fingerprint,
-                        or the RFC Message-ID at the root of an IMAP thread.
+                        or the RFC Message-ID at the root of an IMAP thread; empty for a
+                        repository.
                       type: string
                     imapThreadId:
                       description: IMAPThreadID is the optional server-assigned OBJECTID
                         or Gmail thread ID.
                       type: string
                     kind:
+                      description: |-
+                        Kind repository gives the Task a repository for context and checkout
+                        without a specific issue or thread.
                       enum:
                       - issue
                       - pull_request
                       - thread
                       - alert
+                      - repository
                       type: string
                     mailboxRef:
                       type: string
@@ -573,99 +458,210 @@ spec:
                     workspaceId:
                       type: string
                   required:
-                  - id
                   - kind
                   - source
                   type: object
+                  x-kubernetes-validations:
+                  - message: repository references name an owner and repository; other
+                      kinds need an id
+                    rule: 'self.kind == ''repository'' ? has(self.repositoryOwner)
+                      && has(self.repositoryName) : has(self.id) && size(self.id)
+                      > 0'
                 type: array
-              lastMessageAt:
+              lastActivityAt:
                 description: |-
-                  LastMessageAt survives bounded conversation history and changes only for
-                  user, external, and agent messages, never lifecycle status entries.
+                  LastActivityAt orders the dashboard Task list: the latest prompt, wake
+                  or turn result.
                 format: date-time
                 type: string
-              lastResultAt:
-                format: date-time
-                type: string
-              lastWorkerExit:
-                type: string
-              mcpProbe:
-                description: |-
-                  MCPProbeStatus is the latest worker-side connectivity check for this Task.
-                  It contains only endpoint names and bounded results, never credentials or URLs.
+              lastBuild:
+                description: TaskBuild summarizes the latest skaffold_run.
                 properties:
-                  checkedAt:
-                    description: |-
-                      CheckedAt is the time of the last completed check. Endpoints keep that
-                      result while a newer check is pending or after it failed.
+                  completedAt:
                     format: date-time
                     type: string
-                  endpoints:
+                  error:
+                    maxLength: 2000
+                    type: string
+                  images:
                     items:
                       properties:
-                        detail:
-                          maxLength: 120
-                          type: string
-                        instructions:
-                          description: Instructions is the server's bounded initialize
-                            instructions text.
-                          maxLength: 500
-                          type: string
                         name:
-                          maxLength: 64
+                          maxLength: 512
                           type: string
-                        serverTitle:
-                          description: ServerTitle is serverInfo.title, or the formatted
-                            implementation name.
-                          maxLength: 64
+                        tag:
+                          maxLength: 1024
                           type: string
-                        state:
-                          enum:
-                          - available
-                          - unavailable
-                          type: string
-                        tools:
-                          description: Tools lists the tool names the server advertised.
-                          items:
-                            maxLength: 64
-                            type: string
-                          maxItems: 64
-                          type: array
                       required:
                       - name
-                      - state
                       type: object
                     maxItems: 32
                     type: array
-                  podUid:
-                    maxLength: 80
-                    type: string
-                  requestId:
-                    maxLength: 160
-                    type: string
                   state:
                     enum:
-                    - pending
-                    - complete
+                    - succeeded
                     - failed
-                    type: string
-                  updatedAt:
-                    format: date-time
+                    - blocked
                     type: string
                 required:
-                - podUid
-                - requestId
+                - completedAt
                 - state
-                - updatedAt
                 type: object
-              objectivePublished:
-                description: ObjectivePublished records that the objective reached
-                  the Task queue.
-                type: boolean
-              outputs:
-                additionalProperties:
-                  type: string
+              lastEventTurnAt:
+                description: LastEventTurnAt spaces event-started turns by the coalescing
+                  window.
+                format: date-time
+                type: string
+              lastTurn:
+                description: |-
+                  TaskTurn summarizes the latest turn; the conversation itself is in the
+                  worker's logs.
+                properties:
+                  completedAt:
+                    format: date-time
+                    type: string
+                  failureReason:
+                    enum:
+                    - credits_exhausted
+                    - blocked
+                    - failed
+                    - stopped
+                    type: string
+                  metrics:
+                    description: TurnMetrics contains measurements for one turn.
+                    properties:
+                      apiDurationMs:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      cacheReadTokens:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      cacheWriteTokens:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      compactions:
+                        description: Compactions counts the session summaries made
+                          during the turn.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      contextLimit:
+                        description: ContextLimit is the effective compaction threshold
+                          at the end of this turn.
+                        format: int64
+                        maximum: 1000000000000
+                        minimum: 0
+                        type: integer
+                      contextTokens:
+                        description: |-
+                          ContextTokens is the latest model request's input including cached tokens,
+                          rather than cumulative input usage across the turn.
+                        format: int64
+                        maximum: 1000000000000
+                        minimum: 0
+                        type: integer
+                      durationMs:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      inputTokens:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      modelCalls:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      modelContext:
+                        description: ModelContext is the discovered model capacity,
+                          when available.
+                        format: int64
+                        maximum: 1000000000000
+                        minimum: 0
+                        type: integer
+                      outputTokens:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                    type: object
+                  model:
+                    maxLength: 200
+                    type: string
+                  startedAt:
+                    format: date-time
+                    type: string
+                  summary:
+                    description: Summary is the turn's final answer, bounded.
+                    maxLength: 8000
+                    type: string
+                required:
+                - startedAt
                 type: object
+              lastWorkerExit:
+                type: string
+              mcpServers:
+                description: MCPServers are the endpoint states the latest turn reported.
+                items:
+                  properties:
+                    detail:
+                      maxLength: 120
+                      type: string
+                    name:
+                      maxLength: 64
+                      type: string
+                    state:
+                      enum:
+                      - available
+                      - unavailable
+                      type: string
+                    title:
+                      description: Title is serverInfo.title, or the formatted implementation
+                        name.
+                      maxLength: 64
+                      type: string
+                    tools:
+                      items:
+                        maxLength: 128
+                        type: string
+                      maxItems: 64
+                      type: array
+                  required:
+                  - name
+                  - state
+                  type: object
+                maxItems: 32
+                type: array
+              pending:
+                description: Pending holds chat prompts until a turn takes them.
+                items:
+                  description: TaskInput is a chat prompt waiting for a turn.
+                  properties:
+                    actor:
+                      maxLength: 512
+                      type: string
+                    at:
+                      format: date-time
+                      type: string
+                    id:
+                      maxLength: 64
+                      type: string
+                    text:
+                      maxLength: 16384
+                      type: string
+                      x-kubernetes-validations:
+                      - message: text must fit in 16384 UTF-8 bytes
+                        rule: size(bytes(self)) <= 16384
+                  required:
+                  - actor
+                  - at
+                  - id
+                  - text
+                  type: object
+                maxItems: 64
+                type: array
               phase:
                 description: TaskPhase describes the current lifecycle state of the
                   Task.
@@ -677,117 +673,37 @@ spec:
                 - Completed
                 - Failed
                 type: string
-              progress:
-                properties:
-                  summary:
-                    type: string
-                  updatedAt:
-                    format: date-time
-                    type: string
-                type: object
-              queue:
-                description: |-
-                  Queue is the declared RabbitMQ Task queue, deleted with the Task even
-                  after its Agent is gone.
-                type: string
-              queueMessageId:
-                type: string
               reason:
                 type: string
-              retryWorker:
-                description: RetryWorker authorizes replacing a worker the operator
-                  stopped itself.
-                type: boolean
-              runtimePublishedGeneration:
+              wakes:
                 description: |-
-                  RuntimePublishedGeneration is the latest Task generation sent to the
-                  resident worker as runtime configuration.
-                format: int64
-                type: integer
-              sessionEpoch:
-                type: integer
-              turnId:
-                description: TurnID and TurnStartedAt identify the current model turn,
-                  not Pod uptime.
-                maxLength: 160
-                type: string
-              turnProgress:
-                description: TurnProgress checkpoints the latest visible transcript,
-                  including an interrupted turn.
-                properties:
-                  backend:
-                    enum:
-                    - claude
-                    - codex
-                    - opencode
-                    type: string
-                  content:
-                    maxLength: 8000
-                    type: string
-                  contextTokens:
-                    format: int64
-                    maximum: 1000000000000
-                    minimum: 0
-                    type: integer
-                  id:
-                    maxLength: 160
-                    type: string
-                  model:
-                    maxLength: 200
-                    type: string
-                  promptBytes:
-                    format: int64
-                    maximum: 1000000000000
-                    minimum: 0
-                    type: integer
-                  thinking:
-                    maxLength: 8000
-                    type: string
-                  tools:
-                    items:
-                      properties:
-                        args:
-                          maxLength: 600
-                          type: string
-                        server:
-                          maxLength: 64
-                          type: string
-                        status:
-                          enum:
-                          - running
-                          - done
-                          - failed
-                          type: string
-                        tool:
-                          maxLength: 128
-                          type: string
-                      required:
-                      - server
-                      - status
-                      - tool
-                      type: object
-                    maxItems: 30
-                    type: array
-                  updatedAt:
-                    format: date-time
-                    type: string
-                required:
-                - content
-                - id
-                - updatedAt
-                type: object
-              turnPromptBytes:
-                description: |-
-                  TurnPromptBytes is the current turn's initial CLI prompt size, available
-                  before the backend reports token usage.
-                format: int64
-                maximum: 1000000000000
-                minimum: 0
-                type: integer
-              turnStartedAt:
-                format: date-time
-                type: string
+                  Wakes holds routing keys with activity a turn has not taken yet. Only
+                  the key and time are kept; the worker reads the activity at its source.
+                items:
+                  description: TaskWake records activity on a routing key since the
+                    last turn.
+                  properties:
+                    at:
+                      format: date-time
+                      type: string
+                    key:
+                      maxLength: 1024
+                      type: string
+                    source:
+                      description: Source names the binding, Mailbox, Feed or caller
+                        that reported it.
+                      maxLength: 253
+                      type: string
+                  required:
+                  - at
+                  - key
+                  - source
+                  type: object
+                maxItems: 64
+                type: array
               workerPodName:
+                description: WorkerPodName and WorkerPodUID name the current or last
+                  turn Pod.
                 type: string
               workerPodUID:
                 type: string

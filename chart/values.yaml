@@ -45,6 +45,28 @@ publicMCP:
 
 bootstrapRbac: true
 
+# Build service: workers send their checkout; Kaniko runs in `namespace`.
+builder:
+  namespace: codemowers-agent-builds
+  # Registryless host; pushes go to <registryHost>/<deploy namespace>/<image>
+  # with a token of the Agent's ServiceAccount.
+  registryHost: ""
+  # Namespaces whose Agent ServiceAccounts the service may impersonate and
+  # mint registry tokens for.
+  agentNamespaces: []
+  # Optional Kaniko layer cache: <cacheRepo>/<deploy namespace>, with the
+  # config.json of cacheSecretName in the harness namespace.
+  cacheRepo: ""
+  cacheSecretName: ""
+  kubectlImage: registry.k8s.io/kubectl:v1.36.6
+  resources:
+    requests:
+      memory: 256Mi
+      cpu: 50m
+    limits:
+      memory: 2Gi
+      cpu: "2"
+
 webhook:
   enabled: true
   # Full public origin displayed in the UI's webhook setup instructions.
@@ -82,15 +104,6 @@ operator:
       memory: 128Mi
       cpu: 200m
 
-rabbitmq:
-  # RabbitmqCluster name, <release>-events when empty. Its topology objects are
-  # named after it, so pointing this at an existing cluster adopts its queues.
-  name: ""
-  storage: 10Gi
-  # Signing keys of the cluster's ServiceAccount issuer, which workers' broker
-  # tokens are verified against. RabbitMQ requires HTTPS. EKS publishes them
-  # at the public issuer's /keys URL, verified with system CAs (empty
-  # jwksCACertFile); k3s serves them from the API server once anonymous
-  # discovery is allowed.
-  jwksURI: https://kubernetes.default.svc.cluster.local/openid/v1/jwks
-  jwksCACertFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+history:
+  lokiURL: ''
+  tenant: ''

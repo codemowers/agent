@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
@@ -18,7 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-var modelNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,120}$`)
+var modelNamePattern = regexp.MustCompile(`^[^\x00-\x20\x7f]{1,200}$`)
 var githubUsernamePattern = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$`)
 var numericUsernamePattern = regexp.MustCompile(`^[0-9]+$`)
 
@@ -61,6 +63,24 @@ type modelChoice struct {
 	Label string `json:"label"`
 }
 
+type providerModels struct {
+	Name    string        `json:"name"`
+	Models  []modelChoice `json:"models"`
+	Options []modelOption `json:"options"`
+	Warning string        `json:"warning,omitempty"`
+}
+
+// modelOption is a request setting a provider understands: the Messages API
+// effort, or a variable its chat template reads.
+type modelOption struct {
+	Name    string   `json:"name"`
+	Field   string   `json:"field"` // "effort" or "chatTemplateKwargs"
+	Values  []string `json:"values"`
+	Default string   `json:"default,omitempty"`
+}
+
+var messagesEfforts = []string{"low", "medium", "high", "xhigh", "max"}
+
 func (h *Handler) listAgentModels(w http.ResponseWriter, r *http.Request) {
 	identity, ok := h.authenticatedCaller(w, r)
 	if !ok {
@@ -81,61 +101,92 @@ func (h *Handler) listAgentModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := struct {
-		Backend string        `json:"backend"`
-		Default string        `json:"default"`
-		Models  []modelChoice `json:"models"`
-		Warning string        `json:"warning,omitempty"`
-	}{Backend: agent.Spec.Model.Backend, Default: agent.Spec.Model.Name, Models: []modelChoice{{Name: "", Label: "Agent default"}}}
+		Default   agentsv1alpha1.ModelSelection `json:"default"`
+		Providers []providerModels              `json:"providers"`
+	}{Default: agent.Spec.Model, Providers: make([]providerModels, len(agent.Spec.ModelProviders))}
 	var secret corev1.Secret
-	key := agentsv1alpha1.ModelCredentialKey(agent.Spec.Model)
-	if h.APIReader == nil {
-		result.Warning = "Model discovery unavailable: Secret reader unavailable"
-		jsonOK(w, result)
-		return
-	}
-	if err := h.APIReader.Get(r.Context(), client.ObjectKey{Namespace: agent.Namespace, Name: agentsv1alpha1.CredentialSecret(&agent)}, &secret); err != nil {
-		switch {
-		case apierrors.IsNotFound(err):
-			result.Warning = "Model discovery unavailable: credential Secret not found"
-		case apierrors.IsForbidden(err):
-			result.Warning = "Model discovery unavailable: credential Secret access denied"
-		default:
-			result.Warning = "Model discovery unavailable: credential Secret read failed"
+	secretWarning := ""
+	switch {
+	case h.APIReader == nil:
+		secretWarning = "Model discovery unavailable: Secret reader unavailable"
+	default:
+		if err := h.APIReader.Get(r.Context(), client.ObjectKey{Namespace: agent.Namespace, Name: agentsv1alpha1.CredentialSecret(&agent)}, &secret); err != nil {
+			switch {
+			case apierrors.IsNotFound(err):
+				secretWarning = "Model discovery unavailable: credential Secret not found"
+			case apierrors.IsForbidden(err):
+				secretWarning = "Model discovery unavailable: credential Secret access denied"
+			default:
+				secretWarning = "Model discovery unavailable: credential Secret read failed"
+			}
 		}
-		jsonOK(w, result)
-		return
 	}
-	if len(secret.Data[key]) == 0 {
-		result.Warning = "Model discovery unavailable: configured credential key missing"
-		jsonOK(w, result)
-		return
+	var wg sync.WaitGroup
+	for i, provider := range agent.Spec.ModelProviders {
+		entry := &result.Providers[i]
+		entry.Name, entry.Models, entry.Options = provider.Name, []modelChoice{}, []modelOption{}
+		if secretWarning != "" {
+			entry.Warning = secretWarning
+			continue
+		}
+		key := secret.Data[agentsv1alpha1.ModelCredentialKey(provider)]
+		if len(key) == 0 {
+			entry.Warning = "Model discovery unavailable: configured credential key missing"
+			continue
+		}
+		wg.Add(1)
+		go func(provider agentsv1alpha1.ModelProvider, token string) {
+			defer wg.Done()
+			entry.Options = []modelOption{{Name: "effort", Field: "effort", Values: messagesEfforts}}
+			models, err := discoverModels(r.Context(), provider, token, h.ModelHTTPClient)
+			if err != nil {
+				entry.Warning = "Model discovery unavailable: " + err.Error()
+				return
+			}
+			entry.Models = models
+		}(provider, string(key))
 	}
-	models, err := discoverModels(r.Context(), agent.Spec.Model, string(secret.Data[key]), h.ModelHTTPClient)
-	if err != nil {
-		result.Warning = "Model discovery unavailable: " + err.Error()
-	} else {
-		result.Models = append(result.Models, models...)
-	}
+	wg.Wait()
 	jsonOK(w, result)
 }
 
-func discoverModels(ctx context.Context, model agentsv1alpha1.ModelSpec, token string, httpClient *http.Client) ([]modelChoice, error) {
+// validModelSelection accepts only a provider the Agent declares; the model
+// name is whatever that provider serves.
+func validModelSelection(agent *agentsv1alpha1.Agent, selection *agentsv1alpha1.ModelSelection) error {
+	if selection == nil {
+		return nil
+	}
+	if !modelNamePattern.MatchString(selection.Name) {
+		return fmt.Errorf("invalid model name")
+	}
+	if _, ok := agent.ModelProvider(selection.Provider); !ok {
+		return fmt.Errorf("Agent declares no model provider %q", selection.Provider)
+	}
+	if selection.Effort != "" && !slices.Contains(messagesEfforts, selection.Effort) {
+		return fmt.Errorf("effort must be one of %s", strings.Join(messagesEfforts, ", "))
+	}
+	if len(selection.ChatTemplateKwargs) > 8 {
+		return fmt.Errorf("at most 8 chat template variables")
+	}
+	for k, v := range selection.ChatTemplateKwargs {
+		if !templateKwargName.MatchString(k) || len(v) > 64 {
+			return fmt.Errorf("invalid chat template variable %q", k)
+		}
+	}
+	return nil
+}
+
+var templateKwargName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,63}$`)
+
+func discoverModels(ctx context.Context, model agentsv1alpha1.ModelProvider, token string, httpClient *http.Client) ([]modelChoice, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
-	backend := model.Backend
-	var endpoint string
-	switch backend {
-	case "claude":
-		endpoint = "https://api.anthropic.com/v1/models?limit=100"
-	case "codex":
-		endpoint = "https://api.openai.com/v1/models"
-	case "opencode":
-		// An OpenAI-compatible server such as llama.cpp lists what it serves.
-		endpoint = strings.TrimRight(model.BaseURL, "/") + "/models"
-	default:
-		return nil, fmt.Errorf("unknown backend")
+	baseURL := strings.TrimRight(model.BaseURL, "/")
+	if baseURL == "" {
+		baseURL = "https://api.anthropic.com"
 	}
+	endpoint := baseURL + "/v1/models?limit=100"
 	seen := make(map[string]bool)
 	models := make([]modelChoice, 0)
 	for page := 0; endpoint != "" && page < 10; page++ {
@@ -143,12 +194,10 @@ func discoverModels(ctx context.Context, model agentsv1alpha1.ModelSpec, token s
 		if err != nil {
 			return nil, err
 		}
-		if backend == "claude" {
-			request.Header.Set("x-api-key", token)
-			request.Header.Set("anthropic-version", "2023-06-01")
-		} else {
-			request.Header.Set("Authorization", "Bearer "+token)
-		}
+		request.Header.Set("x-api-key", token)
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("anthropic-version", "2023-06-01")
+		request.Header.Set("User-Agent", "codemowers-agent (+https://github.com/codemowers/agent)")
 		response, err := httpClient.Do(request)
 		if err != nil {
 			return nil, err
@@ -171,7 +220,7 @@ func discoverModels(ctx context.Context, model agentsv1alpha1.ModelSpec, token s
 			return nil, fmt.Errorf("invalid provider response")
 		}
 		for _, item := range body.Data {
-			if !modelNamePattern.MatchString(item.ID) || seen[item.ID] || !codingModel(backend, item.ID) {
+			if !modelNamePattern.MatchString(item.ID) || seen[item.ID] {
 				continue
 			}
 			seen[item.ID] = true
@@ -181,36 +230,18 @@ func discoverModels(ctx context.Context, model agentsv1alpha1.ModelSpec, token s
 			}
 			models = append(models, modelChoice{Name: item.ID, Label: label})
 		}
-		if backend != "claude" || !body.HasMore {
+		if !body.HasMore {
 			endpoint = ""
 			break
 		}
 		if body.LastID == "" {
 			return nil, fmt.Errorf("invalid provider pagination")
 		}
-		endpoint = "https://api.anthropic.com/v1/models?limit=100&after_id=" + url.QueryEscape(body.LastID)
+		endpoint = baseURL + "/v1/models?limit=100&after_id=" + url.QueryEscape(body.LastID)
 	}
 	if endpoint != "" {
 		return nil, fmt.Errorf("provider model list exceeded page limit")
 	}
 	sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
 	return models, nil
-}
-
-func codingModel(backend, id string) bool {
-	switch backend {
-	case "claude":
-		return strings.HasPrefix(id, "claude-")
-	case "opencode":
-		return true
-	}
-	if !strings.HasPrefix(id, "gpt-") && !strings.HasPrefix(id, "codex-") && !strings.HasPrefix(id, "o1") && !strings.HasPrefix(id, "o3") && !strings.HasPrefix(id, "o4") {
-		return false
-	}
-	for _, excluded := range []string{"audio", "image", "realtime", "transcribe", "search", "embedding", "tts"} {
-		if strings.Contains(id, excluded) {
-			return false
-		}
-	}
-	return true
 }

@@ -1,6 +1,7 @@
 package v1alpha1
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
 )
@@ -11,18 +12,36 @@ func CredentialSecret(agent *Agent) string {
 	return agent.Spec.CredentialSecretRef.Name
 }
 
-// ModelCredentialEnv is the environment variable the backend's CLI reads its
-// API key from.
-func ModelCredentialEnv(backend string) string {
-	return map[string]string{"claude": "ANTHROPIC_API_KEY", "codex": "OPENAI_API_KEY", "opencode": "AGENT_MODEL_API_KEY"}[backend]
+// ModelCredentialKey is the credential Secret key holding the provider's API key.
+func ModelCredentialKey(provider ModelProvider) string {
+	if provider.CredentialKeyRef != "" {
+		return provider.CredentialKeyRef
+	}
+	return "AGENT_MODEL_API_KEY"
 }
 
-// ModelCredentialKey is the credential Secret key holding the model's API key.
-func ModelCredentialKey(model ModelSpec) string {
-	if model.CredentialKeyRef != "" {
-		return model.CredentialKeyRef
+// ModelProvider returns the Agent's provider with that name.
+func (a *Agent) ModelProvider(name string) (ModelProvider, bool) {
+	for _, p := range a.Spec.ModelProviders {
+		if p.Name == name {
+			return p, true
+		}
 	}
-	return ModelCredentialEnv(model.Backend)
+	return ModelProvider{}, false
+}
+
+// TaskModel resolves the Task's model, or the Agent default, to a declared
+// provider. A Task cannot reach a server the Agent does not declare.
+func (a *Agent) TaskModel(task *Task) (ModelProvider, ModelSelection, error) {
+	selection := a.Spec.Model
+	if task.Spec.Model != nil {
+		selection = *task.Spec.Model
+	}
+	provider, ok := a.ModelProvider(selection.Provider)
+	if !ok {
+		return ModelProvider{}, selection, fmt.Errorf("model provider %q is not declared by Agent %s", selection.Provider, a.Name)
+	}
+	return provider, selection, nil
 }
 
 // GitHubDotCom reports whether a GitHub provider is github.com or a GHE.com

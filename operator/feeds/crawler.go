@@ -34,13 +34,12 @@ const (
 	defaultInterval = time.Hour
 	maxFeedBytes    = 8 << 20
 	maxItems        = 100
-	maxWakeItems    = 20
 	retryAfter      = time.Minute
 )
 
 // FeedReconciler polls each Feed on its interval and wakes the Tasks of its
-// FeedBindings once per poll that finds new items. Status advances only after
-// every wake succeeded, so a failure repeats on the next poll.
+// FeedBindings after new items are persisted. A pending timestamp survives
+// failed wakes and is retried before the next poll.
 type FeedReconciler struct {
 	client.Client
 	HTTP      *http.Client
@@ -52,6 +51,9 @@ func (r *FeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	var feed agentsv1alpha1.Feed
 	if err := r.Get(ctx, req.NamespacedName, &feed); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if feed.Status.PendingWakeAt != nil {
+		return r.deliverWake(ctx, &feed)
 	}
 	interval := defaultInterval
 	if feed.Spec.Interval != nil && feed.Spec.Interval.Duration >= time.Minute {
@@ -82,11 +84,14 @@ func (r *FeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	if err := r.Status().Update(ctx, &feed); err != nil {
 		return ctrl.Result{}, err
 	}
+	if feed.Status.PendingWakeAt != nil {
+		return r.deliverWake(ctx, &feed)
+	}
 	return ctrl.Result{RequeueAfter: interval}, nil
 }
 
 // poll fetches the feed and updates its status fields in place. It returns
-// an error, leaving the cursor unchanged, when the fetch or a wake failed.
+// an error when fetching or parsing fails.
 func (r *FeedReconciler) poll(ctx context.Context, feed *agentsv1alpha1.Feed) error {
 	if !strings.HasPrefix(feed.Spec.URL, "https://") {
 		return errors.New("feed URL must use https")
@@ -164,12 +169,9 @@ func (r *FeedReconciler) poll(ctx context.Context, feed *agentsv1alpha1.Feed) er
 	if len(items) > maxItems {
 		items = items[:maxItems]
 	}
-	// The first poll records the existing items without waking anyone.
 	if len(fresh) > 0 {
-		if err := r.wakeBindings(ctx, feed, parsed.Title, now, fresh); err != nil {
-			return err
-		}
 		feed.Status.LastChangedAt = &now
+		feed.Status.PendingWakeAt = &now
 	}
 	feed.Status.Items = items
 	feed.Status.ETag = response.Header.Get("ETag")
@@ -177,35 +179,28 @@ func (r *FeedReconciler) poll(ctx context.Context, feed *agentsv1alpha1.Feed) er
 	return nil
 }
 
-func (r *FeedReconciler) wakeBindings(ctx context.Context, feed *agentsv1alpha1.Feed, title string, seen metav1.Time, items []*gofeed.Item) error {
+func (r *FeedReconciler) wakeBindings(ctx context.Context, feed *agentsv1alpha1.Feed) error {
 	var bindings agentsv1alpha1.FeedBindingList
 	if err := r.List(ctx, &bindings, client.InNamespace(feed.Namespace)); err != nil {
 		return err
 	}
-	if title = plainText(title, 200); title == "" {
-		title = feed.Name
-	}
-	text, key := wakeText(title, seen.Time, items), wakeKey(feed.Spec.URL, items)
 	for _, binding := range bindings.Items {
 		if binding.Spec.FeedRef != feed.Name {
 			continue
 		}
-		if err := r.wake(ctx, feed.Namespace, binding.Spec.TaskRef, key, text, items[0].Link); err != nil {
+		if err := r.wake(ctx, feed.Namespace, binding.Spec.TaskRef, feed.Spec.URL, *feed.Status.PendingWakeAt); err != nil {
 			return fmt.Errorf("wake Task %s: %w", binding.Spec.TaskRef, err)
 		}
 	}
 	return nil
 }
 
-func (r *FeedReconciler) wake(ctx context.Context, namespace, task, key, text, link string) error {
+func (r *FeedReconciler) wake(ctx context.Context, namespace, task, key string, seen metav1.Time) error {
 	token, err := os.ReadFile(r.TokenFile)
 	if err != nil {
 		return err
 	}
-	body := map[string]string{"text": text}
-	if u, err := url.Parse(link); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" && len(link) <= 2048 {
-		body["url"] = link
-	}
+	body := map[string]string{"key": key, "at": seen.Format(time.RFC3339Nano)}
 	payload, _ := json.Marshal(body)
 	endpoint := strings.TrimRight(r.WakeURL, "/") + "/internal/v1/namespaces/" + url.PathEscape(namespace) + "/tasks/" + url.PathEscape(task) + "/wake"
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -214,7 +209,6 @@ func (r *FeedReconciler) wake(ctx context.Context, namespace, task, key, text, l
 	}
 	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Idempotency-Key", key)
 	response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
 	if err != nil {
 		return err
@@ -238,40 +232,6 @@ func itemID(item *gofeed.Item) string {
 		return "sha256:" + hex.EncodeToString(sum[:])
 	}
 	return id
-}
-
-// wakeKey is stable across retries of the same poll, so a repeated wake is
-// recorded once.
-func wakeKey(feedURL string, items []*gofeed.Item) string {
-	ids := make([]string, len(items))
-	for i, item := range items {
-		ids[i] = itemID(item)
-	}
-	sum := sha256.Sum256([]byte(feedURL + "\n" + strings.Join(ids, "\n")))
-	return "feed-" + hex.EncodeToString(sum[:16])
-}
-
-// wakeText lists the new items' titles and links with the time they were
-// first seen, which the feeds MCP accepts as a since cursor; the worker
-// follows the links it finds relevant.
-func wakeText(title string, seen time.Time, items []*gofeed.Item) string {
-	noun := "items"
-	if len(items) == 1 {
-		noun = "item"
-	}
-	lines := []string{fmt.Sprintf("%s: %d new %s, first seen %s", title, len(items), noun, seen.UTC().Format(time.RFC3339))}
-	for i, item := range items {
-		if i == maxWakeItems {
-			lines = append(lines, fmt.Sprintf("and %d more", len(items)-maxWakeItems))
-			break
-		}
-		line := plainText(item.Title, 300)
-		if item.Link != "" {
-			line += " — " + truncate(item.Link, 500)
-		}
-		lines = append(lines, line)
-	}
-	return truncate(strings.Join(lines, "\n"), 4096)
 }
 
 var tags = regexp.MustCompile(`<[^>]*>`)
@@ -323,4 +283,18 @@ var sharedAddressSpace = net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMa
 
 func publicIP(ip net.IP) bool {
 	return ip.IsGlobalUnicast() && !ip.IsPrivate() && !sharedAddressSpace.Contains(ip)
+}
+
+func (r *FeedReconciler) deliverWake(ctx context.Context, feed *agentsv1alpha1.Feed) (ctrl.Result, error) {
+	err := r.wakeBindings(ctx, feed)
+	if err != nil {
+		meta.SetStatusCondition(&feed.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "WakeFailed", Message: truncate(err.Error(), 512), ObservedGeneration: feed.Generation})
+		if err := r.Status().Update(ctx, feed); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: retryAfter}, nil
+	}
+	feed.Status.PendingWakeAt = nil
+	meta.SetStatusCondition(&feed.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Woken", Message: "Feed items recorded and bound Tasks woken", ObservedGeneration: feed.Generation})
+	return ctrl.Result{Requeue: true}, r.Status().Update(ctx, feed)
 }

@@ -14,14 +14,6 @@ so Skaffold can replace bare image names with the images it built. */}}
 {{- end -}}
 {{- end -}}
 
-{{/* RabbitmqCluster name; its topology objects share the prefix before -events. */}}
-{{- define "agent.rabbitmq" -}}
-{{- .Values.rabbitmq.name | default (printf "%s-events" .Release.Name) -}}
-{{- end -}}
-{{- define "agent.rabbitmqPrefix" -}}
-{{- trimSuffix "-events" (include "agent.rabbitmq" .) -}}
-{{- end -}}
-
 {{- define "agent.imagePullSecrets" -}}
 {{- with compact .Values.imagePullSecrets }}
 imagePullSecrets:

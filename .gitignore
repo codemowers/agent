@@ -2,8 +2,8 @@ node_modules/
 .go-build/
 /operator/.local-go-cache/
 /operator/.local-go-tmp/
-/webhook/.local-go-cache/
-/webhook/.local-go-tmp/
+/operator/webhook/.local-go-cache/
+/operator/webhook/.local-go-tmp/
 .tmp/
 /public/
 skaffold.env
@@ -20,7 +20,8 @@ artifacts.json
 *.swo
 *~
 specs/
-/webhook/webhook
+/operator/webhook/webhook
 
 # Python helper bytecode
 __pycache__/
+/scripts/

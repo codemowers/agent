@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/codemowers/agent/operator/internal/controller"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	authenticationclient "k8s.io/client-go/kubernetes/typed/authentication/v1"
@@ -24,30 +26,23 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
-	"github.com/codemowers/agent/operator/internal/rabbitmq"
 )
 
-// Publisher is the subset of rabbitmq.Manager used by the API handler.
-type Publisher interface {
-	DeclareQueue(name string) error
-	DeclareProbeQueue(name string) error
-	Publish(ctx context.Context, queue string, msg rabbitmq.PromptMessage) error
-}
-
-// Handler serves the web UI and REST API for Task management.
 type Handler struct {
-	Client    client.Client
-	APIReader client.Reader
-	Events    *Events
-	AMQP      Publisher // nil if RabbitMQ not configured
-	Addr      string
-	MCPAddr   string
+	Client                    client.Client
+	APIReader                 client.Reader
+	Events                    *Events
+	HistoryURL, HistoryTenant string
+	HistoryHTTPClient         *http.Client
+	WorkerHTTPClient          *http.Client
+	Addr                      string
+	MCPAddr                   string
 	// HarnessNamespace names the operator's Services, which are the
 	// audiences of the tokens its callers present.
 	HarnessNamespace string
 	// WakeAddr serves the wake endpoint to in-cluster callers.
 	WakeAddr               string
-	Waker                  TaskWaker
+	Intake                 *controller.Intake
 	AccessReviews          authclient.AuthorizationV1Interface
 	Verifier               tokenVerifier
 	Reviewer               accessReviewer
@@ -61,7 +56,6 @@ type Handler struct {
 	WebhookEnabled         bool
 	DevicesEnabled         bool
 	PodIP                  string
-	promptRequests         sync.Map
 	MCPClientID            string
 	PublicBrowserNamespace string
 	PublicBrowserName      string
@@ -70,16 +64,6 @@ type Handler struct {
 	browserSessions        sync.Map
 }
 
-// taskQueue resolves the Task's queue through its Agent's worker ServiceAccount.
-func (h *Handler) taskQueue(ctx context.Context, task *agentsv1alpha1.Task) (string, error) {
-	var agent agentsv1alpha1.Agent
-	if err := h.Client.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: task.Spec.AgentRef}, &agent); err != nil {
-		return "", fmt.Errorf("Task Agent unavailable: %w", err)
-	}
-	return agentsv1alpha1.TaskQueue(task, &agent), nil
-}
-
-// NeedLeaderElection serves the UI and worker MCP on every replica.
 func (h *Handler) NeedLeaderElection() bool { return false }
 
 func (h *Handler) Start(ctx context.Context) error {
@@ -87,9 +71,10 @@ func (h *Handler) Start(ctx context.Context) error {
 	srv := &http.Server{Addr: h.Addr, Handler: h.routes()}
 	mcpMux := http.NewServeMux()
 	mcpMux.HandleFunc("POST /mcp", h.agentMCP)
-	mcpMux.HandleFunc("POST /internal/prompt/{request}", h.receivePrompt)
 	mcpSrv := &http.Server{Addr: h.MCPAddr, Handler: mcpMux}
 	wakeMux := http.NewServeMux()
+	wakeMux.HandleFunc("POST /internal/v1/events", h.intakeWebhook)
+	wakeMux.HandleFunc("POST /internal/v1/namespaces/{namespace}/mailboxes/{name}/events", h.intakeMail)
 	wakeMux.HandleFunc("POST /internal/v1/namespaces/{namespace}/tasks/{name}/wake", h.wakeTask)
 	wakeSrv := &http.Server{Addr: h.WakeAddr, Handler: wakeMux}
 	go func() {
@@ -132,19 +117,20 @@ func (h *Handler) routes() *http.ServeMux {
 	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp/{server}", h.publicMCPMetadata)
 	mux.HandleFunc("GET /api/agents", h.listAgents)
 	mux.HandleFunc("GET /api/agents/{namespace}/{name}/models", h.listAgentModels)
-	mux.HandleFunc("GET /api/agents/{namespace}/{name}/task-context", h.taskContext)
 	mux.HandleFunc("POST /api/agents/{namespace}/{name}/suspend", h.setAgentSuspend)
 	mux.HandleFunc("GET /api/me", h.me)
 	mux.HandleFunc("GET /api/tasks", h.listTasks)
 	mux.HandleFunc("GET /api/tasks/{namespace}/{name}", h.getTask)
-	mux.HandleFunc("GET /api/tasks/{namespace}/{name}/prompt", h.inspectPrompt)
+	mux.HandleFunc("GET /api/tasks/{namespace}/{name}/history", h.taskHistory)
+	mux.HandleFunc("GET /api/tasks/{namespace}/{name}/live", h.taskLive)
+	mux.HandleFunc("GET /api/tasks/{namespace}/{name}/context", h.taskContext)
 	mux.HandleFunc("POST /api/events", h.streamEvents)
 	mux.HandleFunc("POST /api/tasks", h.createTask)
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/prompts", h.sendPrompt)
-	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/mcp-probe", h.requestMCPProbe)
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/suspend", h.setTaskSuspend)
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/stop", h.stopTurn)
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/mcps", h.setMCPDisabled)
+	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/controls", h.setControl)
 	mux.HandleFunc("DELETE /api/tasks/{namespace}/{name}", h.deleteTask)
 	root, _ := fs.Sub(publicAssets, "public")
 	static := http.FileServer(http.FS(root))
@@ -162,68 +148,73 @@ func (h *Handler) routes() *http.ServeMux {
 var publicAssets embed.FS
 
 type agentItem struct {
-	Name            string                           `json:"name"`
-	Namespace       string                           `json:"namespace"`
-	Backend         string                           `json:"backend"`
-	ModelName       string                           `json:"modelName,omitempty"`
-	GitHubUsername  string                           `json:"githubUsername,omitempty"`
-	Suspend         bool                             `json:"suspend"`
-	CanPrompt       bool                             `json:"canPrompt"`
-	CanSuspend      bool                             `json:"canSuspend"`
-	IdleSeconds     int32                            `json:"idleSeconds"`
-	Resources       *corev1.ResourceRequirements     `json:"resources,omitempty"`
-	Forges          []agentsv1alpha1.ForgeCapability `json:"forges,omitempty"`
-	ForgesCheckedAt string                           `json:"forgesCheckedAt,omitempty"`
+	Name      string                        `json:"name"`
+	Namespace string                        `json:"namespace"`
+	Title     string                        `json:"title,omitempty"`
+	Model     agentsv1alpha1.ModelSelection `json:"model"`
+	// Pricing is every provider's per-model prices, keyed by model name.
+	Pricing         map[string]agentsv1alpha1.ModelPrice `json:"pricing,omitempty"`
+	GitHubUsername  string                               `json:"githubUsername,omitempty"`
+	Suspend         bool                                 `json:"suspend"`
+	CanPrompt       bool                                 `json:"canPrompt"`
+	CanSuspend      bool                                 `json:"canSuspend"`
+	Resources       *corev1.ResourceRequirements         `json:"resources,omitempty"`
+	Forges          []agentsv1alpha1.ForgeCapability     `json:"forges,omitempty"`
+	ForgesCheckedAt string                               `json:"forgesCheckedAt,omitempty"`
 }
 
 type taskItem struct {
-	Name                string   `json:"name"`
-	Title               string   `json:"title,omitempty"`
-	Namespace           string   `json:"namespace"`
-	AgentName           string   `json:"agentName"`
-	Phase               string   `json:"phase"`
-	Reason              string   `json:"reason"`
-	Objective           string   `json:"objective"`
-	IdleSeconds         int32    `json:"idleSeconds"`
-	Activity            string   `json:"activity,omitempty"`
-	Suspended           bool     `json:"suspended,omitempty"`
-	Completed           bool     `json:"completed,omitempty"`
-	DisabledMCPs        []string `json:"disabledMcps,omitempty"`
-	TurnStartedAt       string   `json:"turnStartedAt,omitempty"`
-	TurnID              string   `json:"turnId,omitempty"`
-	TurnPromptBytes     *int64   `json:"turnPromptBytes,omitempty"`
-	LastResultAt        string   `json:"lastResultAt,omitempty"`
-	CreatedAt           string   `json:"createdAt,omitempty"`
-	ObjectiveSource     string   `json:"objectiveSource,omitempty"`
-	WorkerPod           string   `json:"workerPod,omitempty"`
-	WorkerPodUID        string   `json:"workerPodUid,omitempty"`
-	MCPProbeAt          string   `json:"mcpProbeAt,omitempty"`
-	Summary             string   `json:"summary,omitempty"`
-	SummaryAt           string   `json:"summaryAt,omitempty"`
-	LastMessageID       string   `json:"lastMessageId,omitempty"`
-	LastMessageAt       string   `json:"lastMessageAt,omitempty"`
-	AgentGitHubUsername string   `json:"agentGitHubUsername,omitempty"`
+	Pending      int      `json:"pending"`
+	Wakes        int      `json:"wakes"`
+	Name         string   `json:"name"`
+	Title        string   `json:"title,omitempty"`
+	Namespace    string   `json:"namespace"`
+	AgentName    string   `json:"agentName"`
+	Phase        string   `json:"phase"`
+	Reason       string   `json:"reason"`
+	Objective    string   `json:"objective"`
+	Activity     string   `json:"activity,omitempty"`
+	Suspended    bool     `json:"suspended,omitempty"`
+	Completed    bool     `json:"completed,omitempty"`
+	DisabledMCPs []string `json:"disabledMcps,omitempty"`
+	Controls     []string `json:"controls"`
+	// Compactions totals the Task's session summaries across turns.
+	Compactions int64 `json:"compactions,omitempty"`
+	// Model is the Task's selection; nil follows the Agent default.
+	Model               *agentsv1alpha1.ModelSelection `json:"model,omitempty"`
+	TurnStartedAt       string                         `json:"turnStartedAt,omitempty"`
+	TurnID              string                         `json:"turnId,omitempty"`
+	LastResultAt        string                         `json:"lastResultAt,omitempty"`
+	CreatedAt           string                         `json:"createdAt,omitempty"`
+	WorkerPod           string                         `json:"workerPod,omitempty"`
+	WorkerPodUID        string                         `json:"workerPodUid,omitempty"`
+	Summary             string                         `json:"summary,omitempty"`
+	SummaryAt           string                         `json:"summaryAt,omitempty"`
+	LastMessageAt       string                         `json:"lastMessageAt,omitempty"`
+	AgentGitHubUsername string                         `json:"agentGitHubUsername,omitempty"`
 }
 
 type taskDetail struct {
+	PendingInputs []agentsv1alpha1.TaskInput `json:"pendingInputs"`
 	taskItem
-	TurnProgress       *agentsv1alpha1.TaskTurnProgress   `json:"turnProgress,omitempty"`
 	CanDelete          bool                               `json:"canDelete"`
-	Conversation       []agentsv1alpha1.TaskMessage       `json:"conversation"`
 	ExternalReferences []agentsv1alpha1.ExternalReference `json:"externalReferences"`
-	MCPProbe           *agentsv1alpha1.MCPProbeStatus     `json:"mcpProbe,omitempty"`
+	MCPServers         []agentsv1alpha1.MCPEndpointStatus `json:"mcpServers"`
+	LastTurn           *agentsv1alpha1.TaskTurn           `json:"lastTurn,omitempty"`
+	LastBuild          *agentsv1alpha1.TaskBuild          `json:"lastBuild,omitempty"`
 }
-
 type createTaskReq struct {
-	AgentName      string `json:"agentName"`
-	AgentNamespace string `json:"agentNamespace"`
-	Objective      string `json:"objective"`
-	ModelName      string `json:"modelName,omitempty"`
+	AgentName      string                         `json:"agentName"`
+	AgentNamespace string                         `json:"agentNamespace"`
+	Objective      string                         `json:"objective"`
+	Model          *agentsv1alpha1.ModelSelection `json:"model,omitempty"`
+	Controls       []string                       `json:"controls,omitempty"`
 }
 
 type sendPromptReq struct {
-	Body      string `json:"body"`
-	Interrupt bool   `json:"interrupt,omitempty"`
+	Body string `json:"body"`
+	// Model, when set, is used from the next turn on.
+	Model *agentsv1alpha1.ModelSelection `json:"model,omitempty"`
 }
 
 type mcpToggleReq struct {
@@ -235,6 +226,17 @@ var mcpNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 type suspendReq struct {
 	Suspend bool `json:"suspend"`
+}
+
+const (
+	verbRead    = "get"
+	verbPrompt  = "prompt"
+	verbSuspend = "suspend"
+)
+
+type agentVerbSet struct {
+	read, prompt, suspend bool
+	err                   error
 }
 
 func (h *Handler) config(w http.ResponseWriter, r *http.Request) {
@@ -266,14 +268,6 @@ func (h *Handler) authenticatedCaller(w http.ResponseWriter, r *http.Request) (c
 // conversations, the custom verb prompt creates, prompts, interrupts and
 // configures Tasks, and the custom verb suspend suspends and resumes the Agent
 // and its Tasks.
-const (
-	verbRead    = "get"
-	verbPrompt  = "prompt"
-	verbSuspend = "suspend"
-)
-
-// canAccessAgent reports whether the caller holds verb on the Agent. An Agent
-// with spec.access grants the users and groups it names every verb.
 func (h *Handler) canAccessAgent(r *http.Request, identity caller, agent *agentsv1alpha1.Agent, verb string) (bool, error) {
 	if agent.Spec.Access != nil {
 		return agent.Spec.Access.Admits(identity.subject, identity.groups), nil
@@ -317,13 +311,6 @@ func (h *Handler) canAccessTask(r *http.Request, identity caller, task *agentsv1
 	return agent, true, nil
 }
 
-type agentVerbSet struct {
-	read, prompt, suspend bool
-	err                   error
-}
-
-// agentVerbs checks the dashboard verbs of each Agent, at most eight Agents at
-// a time, skipping prompt and suspend where get is denied.
 func (h *Handler) agentVerbs(r *http.Request, identity caller, agents []agentsv1alpha1.Agent) []agentVerbSet {
 	out := make([]agentVerbSet, len(agents))
 	limit := make(chan struct{}, 8)
@@ -378,13 +365,13 @@ func (h *Handler) listAgents(w http.ResponseWriter, r *http.Request) {
 		out = append(out, agentItem{
 			Name:           a.Name,
 			Namespace:      a.Namespace,
-			Backend:        a.Spec.Model.Backend,
-			ModelName:      a.Spec.Model.Name,
+			Title:          a.Spec.Title,
+			Model:          a.Spec.Model,
+			Pricing:        agentPricing(&a),
 			GitHubUsername: agentGitHubUsername(&a),
 			Suspend:        a.Spec.Suspend,
 			CanPrompt:      canPrompt,
 			CanSuspend:     canSuspend,
-			IdleSeconds:    agentsv1alpha1.AgentIdleSeconds(&a),
 			Resources:      agentsv1alpha1.AgentWorkerResources(&a),
 			Forges:         forges,
 		})
@@ -449,132 +436,6 @@ func (h *Handler) listTasks(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, out)
 }
 
-func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
-	identity, ok := h.authenticatedCaller(w, r)
-	if !ok {
-		return
-	}
-	var task agentsv1alpha1.Task
-	if err := h.Client.Get(r.Context(), client.ObjectKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}, &task); err != nil {
-		jsonError(w, err, http.StatusNotFound)
-		return
-	}
-	agent, allowed, err := h.canAccessTask(r, identity, &task, verbRead)
-	if err != nil {
-		jsonError(w, err, 503)
-		return
-	}
-	if !allowed {
-		jsonError(w, fmt.Errorf("access to Task denied"), http.StatusForbidden)
-		return
-	}
-	canDelete, err := h.canDeleteTask(r, identity, &task, agent)
-	if err != nil {
-		jsonError(w, err, 503)
-		return
-	}
-	item := taskDisplay(&task)
-	item.AgentName = agent.Name
-	item.AgentGitHubUsername = agentGitHubUsername(agent)
-	conversation := task.Status.Conversation
-	if conversation == nil {
-		conversation = []agentsv1alpha1.TaskMessage{}
-	}
-	jsonOK(w, taskDetail{taskItem: item, TurnProgress: task.Status.TurnProgress, CanDelete: canDelete, Conversation: conversation, ExternalReferences: taskExternalReferences(&task), MCPProbe: task.Status.MCPProbe})
-}
-
-func (h *Handler) requestMCPProbe(w http.ResponseWriter, r *http.Request) {
-	identity, ok := h.authenticatedCaller(w, r)
-	if !ok {
-		return
-	}
-	if h.AMQP == nil {
-		jsonError(w, fmt.Errorf("RabbitMQ not configured"), http.StatusServiceUnavailable)
-		return
-	}
-	key := client.ObjectKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
-	var task agentsv1alpha1.Task
-	if err := h.mcpReader().Get(r.Context(), key, &task); err != nil {
-		jsonError(w, err, http.StatusNotFound)
-		return
-	}
-	_, allowed, err := h.canAccessTask(r, identity, &task, verbRead)
-	if err != nil {
-		jsonError(w, err, http.StatusServiceUnavailable)
-		return
-	}
-	if !allowed {
-		jsonError(w, fmt.Errorf("access to Task denied"), http.StatusForbidden)
-		return
-	}
-	if task.Spec.Suspend || task.Status.Phase != agentsv1alpha1.TaskPhaseRunning || task.Status.WorkerPodUID == "" {
-		jsonError(w, fmt.Errorf("Task has no running worker"), http.StatusConflict)
-		return
-	}
-	if probe := task.Status.MCPProbe; probe != nil && probe.PodUID == task.Status.WorkerPodUID && time.Since(probe.UpdatedAt.Time) < 20*time.Second {
-		jsonOK(w, probe)
-		return
-	}
-	requestID := randHex(16)
-	podUID := task.Status.WorkerPodUID
-	taskQueue, err := h.taskQueue(r.Context(), &task)
-	if err != nil {
-		jsonError(w, err, http.StatusServiceUnavailable)
-		return
-	}
-	queue := rabbitmq.ProbeQueue(taskQueue, podUID)
-	if err := h.AMQP.DeclareProbeQueue(queue); err != nil {
-		jsonError(w, fmt.Errorf("probe queue could not be declared: %w", err), http.StatusServiceUnavailable)
-		return
-	}
-	var coalesced *agentsv1alpha1.MCPProbeStatus
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current agentsv1alpha1.Task
-		if err := h.mcpReader().Get(r.Context(), key, &current); err != nil {
-			return err
-		}
-		if current.Spec.Suspend || current.Status.Phase != agentsv1alpha1.TaskPhaseRunning || current.Status.WorkerPodUID != podUID {
-			return fmt.Errorf("worker changed")
-		}
-		if probe := current.Status.MCPProbe; probe != nil && probe.PodUID == podUID && time.Since(probe.UpdatedAt.Time) < 20*time.Second {
-			coalesced = probe
-			return nil
-		}
-		next := &agentsv1alpha1.MCPProbeStatus{RequestID: requestID, PodUID: podUID, State: "pending", UpdatedAt: metav1.Now()}
-		if previous := current.Status.MCPProbe; previous != nil {
-			// Keep the last completed result for display while this check runs.
-			next.Endpoints, next.CheckedAt = previous.Endpoints, previous.CheckedAt
-		}
-		current.Status.MCPProbe = next
-		return h.Client.Status().Update(r.Context(), &current)
-	})
-	if err != nil {
-		jsonError(w, err, http.StatusConflict)
-		return
-	}
-	if coalesced != nil {
-		jsonOK(w, coalesced)
-		return
-	}
-	if err := h.AMQP.Publish(r.Context(), queue, rabbitmq.PromptMessage{Type: "mcp_probe", MessageID: requestID, PodUID: podUID}); err != nil {
-		_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			var current agentsv1alpha1.Task
-			if getErr := h.Client.Get(r.Context(), key, &current); getErr != nil {
-				return getErr
-			}
-			if current.Status.MCPProbe == nil || current.Status.MCPProbe.RequestID != requestID {
-				return nil
-			}
-			current.Status.MCPProbe.State = "failed"
-			current.Status.MCPProbe.UpdatedAt = metav1.Now()
-			return h.Client.Status().Update(r.Context(), &current)
-		})
-		jsonError(w, fmt.Errorf("probe request could not be published"), http.StatusServiceUnavailable)
-		return
-	}
-	jsonOK(w, map[string]string{"requestId": requestID, "state": "pending"})
-}
-
 func taskExternalReferences(task *agentsv1alpha1.Task) []agentsv1alpha1.ExternalReference {
 	references := make([]agentsv1alpha1.ExternalReference, 0, len(task.Spec.ExternalReferences)+len(task.Status.ExternalReferences))
 	references = append(references, task.Spec.ExternalReferences...)
@@ -604,12 +465,8 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, err, 400)
 		return
 	}
-	if taskGoalText(req.Objective) == "" || req.AgentName == "" || req.AgentNamespace == "" {
+	if len(req.Objective) > 16384 || strings.TrimSpace(req.Objective) == "" || req.AgentName == "" || req.AgentNamespace == "" {
 		jsonError(w, fmt.Errorf("agentName, agentNamespace and objective are required"), 400)
-		return
-	}
-	if req.ModelName != "" && !modelNamePattern.MatchString(req.ModelName) {
-		jsonError(w, fmt.Errorf("invalid model name"), 400)
 		return
 	}
 
@@ -628,7 +485,7 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	taskName := fmt.Sprintf("%s-%s", slugify(taskGoalText(req.Objective)), randHex(4))
+	taskName := fmt.Sprintf("%s-%s", slugify(strings.TrimSpace(req.Objective)), randHex(4))
 	task := &agentsv1alpha1.Task{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      taskName,
@@ -646,17 +503,21 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 			}},
 		},
 		Spec: agentsv1alpha1.TaskSpec{
-			AgentRef:    agent.Name,
-			Objective:   req.Objective,
-			IdleSeconds: int32Ptr(agentsv1alpha1.AgentIdleSeconds(&agent)),
-			Resources:   agentsv1alpha1.AgentWorkerResources(&agent),
+			AgentRef:  agent.Name,
+			Objective: req.Objective,
+			Resources: agentsv1alpha1.AgentWorkerResources(&agent),
 		},
 	}
-	if req.ModelName != "" && req.ModelName != agent.Spec.Model.Name {
-		model := agent.Spec.Model
-		model.Name = req.ModelName
-		task.Spec.Model = &model
+	if err := validModelSelection(&agent, req.Model); err != nil {
+		jsonError(w, err, 400)
+		return
 	}
+	task.Spec.Model = req.Model
+	if err := validControls(req.Controls); err != nil {
+		jsonError(w, err, 400)
+		return
+	}
+	task.Spec.Controls = req.Controls
 	if err := h.Client.Create(r.Context(), task); err != nil {
 		jsonError(w, err, 500)
 		return
@@ -666,95 +527,6 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"name": task.Name, "namespace": task.Namespace}) //nolint:errcheck
 }
 
-func (h *Handler) sendPrompt(w http.ResponseWriter, r *http.Request) {
-	requestedAt := time.Now().UnixMilli()
-	identity, ok := h.authenticatedCaller(w, r)
-	if !ok {
-		return
-	}
-	if h.AMQP == nil {
-		jsonError(w, fmt.Errorf("RabbitMQ not configured"), 503)
-		return
-	}
-	var req sendPromptReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
-		jsonError(w, err, 400)
-		return
-	}
-	if req.Body == "" {
-		jsonError(w, fmt.Errorf("body is required"), 400)
-		return
-	}
-	ns := r.PathValue("namespace")
-	name := r.PathValue("name")
-	var task agentsv1alpha1.Task
-	if err := h.Client.Get(r.Context(), client.ObjectKey{Namespace: ns, Name: name}, &task); err != nil {
-		jsonError(w, err, http.StatusNotFound)
-		return
-	}
-	_, allowed, err := h.canAccessTask(r, identity, &task, verbPrompt)
-	if err != nil {
-		jsonError(w, err, 503)
-		return
-	}
-	if !allowed {
-		jsonError(w, fmt.Errorf("access to Task denied"), http.StatusForbidden)
-		return
-	}
-	// Suspended Tasks accept durable steering without resuming their worker.
-	queue, err := h.taskQueue(r.Context(), &task)
-	if err != nil {
-		jsonError(w, err, http.StatusServiceUnavailable)
-		return
-	}
-	if err := h.AMQP.DeclareQueue(queue); err != nil {
-		jsonError(w, fmt.Errorf("declare queue: %w", err), 500)
-		return
-	}
-	msg := rabbitmq.PromptMessage{Type: "prompt", Body: req.Body, MessageID: randHex(16)}
-	if err := h.AMQP.Publish(r.Context(), queue, msg); err != nil {
-		jsonError(w, fmt.Errorf("publish: %w", err), 500)
-		return
-	}
-	// A published prompt is durable in RabbitMQ. Retry status conflicts so the
-	// transcript also records concurrent prompts from other browser sessions.
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current agentsv1alpha1.Task
-		if err := h.Client.Get(r.Context(), client.ObjectKey{Namespace: ns, Name: name}, &current); err != nil {
-			return err
-		}
-		deliveryState := "queued"
-		if slices.Contains(current.Status.DeliveredMessageIDs, msg.MessageID) {
-			deliveryState = "delivered"
-		}
-		current.Status.AppendMessage(agentsv1alpha1.TaskMessage{ID: msg.MessageID, Role: "user", Source: "web", Actor: identity.user,
-			Content: req.Body, DeliveryState: deliveryState, CreatedAt: metav1.Now()})
-		current.Status.Events.WakePending = true
-		return h.Client.Status().Update(r.Context(), &current)
-	}); err != nil {
-		jsonError(w, err, http.StatusServiceUnavailable)
-		return
-	}
-	result := map[string]string{"status": "published"}
-	if req.Interrupt && !task.Spec.Suspend && task.Status.Phase == agentsv1alpha1.TaskPhaseRunning && task.Status.Activity == "working" && task.Status.WorkerPodUID != "" {
-		controlQueue := rabbitmq.ProbeQueue(queue, task.Status.WorkerPodUID)
-		stop := rabbitmq.PromptMessage{Type: "stop", MessageID: randHex(16), PodUID: task.Status.WorkerPodUID, ReceivedAt: requestedAt}
-		err := h.AMQP.DeclareProbeQueue(controlQueue)
-		if err == nil {
-			err = h.AMQP.Publish(r.Context(), controlQueue, stop)
-		}
-		if err != nil {
-			// The prompt is already durable; do not invite a duplicate submission.
-			result["interruptError"] = "Message queued, but interrupt failed. Use Stop to interrupt the current turn."
-		} else {
-			h.recordUserAction(r, &task, identity, "Interrupt requested; steering queued")
-		}
-	}
-	jsonOK(w, result)
-}
-
-// authorizedTask authenticates the caller and loads a Task on whose Agent it
-// holds verb.
 func (h *Handler) authorizedTask(w http.ResponseWriter, r *http.Request, verb string) (caller, *agentsv1alpha1.Task, bool) {
 	identity, ok := h.authenticatedCaller(w, r)
 	if !ok {
@@ -897,66 +669,77 @@ func (h *Handler) setMCPDisabled(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string][]string{"disabledMcps": disabled})
 }
 
-// stopTurn asks the worker to preserve its partial result and end its
-// container. Its PVC and native session remain available for follow-ups.
-func (h *Handler) stopTurn(w http.ResponseWriter, r *http.Request) {
+type controlToggleReq struct {
+	Name    string `json:"name"`
+	Enabled bool   `json:"enabled"`
+}
+
+var controlNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
+
+func validControls(controls []string) error {
+	if len(controls) > 16 {
+		return fmt.Errorf("at most 16 controls")
+	}
+	for _, name := range controls {
+		if !controlNamePattern.MatchString(name) {
+			return fmt.Errorf("invalid control name %q", name)
+		}
+	}
+	return nil
+}
+
+func nonNil(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+// setControl turns one Task control on or off; the worker reads the current
+// list through get_task, so a change also reaches a running turn.
+func (h *Handler) setControl(w http.ResponseWriter, r *http.Request) {
 	identity, task, ok := h.authorizedTask(w, r, verbPrompt)
 	if !ok {
 		return
 	}
-	if h.AMQP == nil {
-		jsonError(w, fmt.Errorf("RabbitMQ not configured"), http.StatusServiceUnavailable)
+	var req controlToggleReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil || !controlNamePattern.MatchString(req.Name) {
+		jsonError(w, fmt.Errorf("a valid control name is required"), 400)
 		return
 	}
-	if task.Spec.Suspend || task.Status.Phase != agentsv1alpha1.TaskPhaseRunning || task.Status.WorkerPodUID == "" || task.Status.Activity != "working" {
-		jsonError(w, fmt.Errorf("Task has no running turn"), http.StatusConflict)
+	controls := make([]string, 0, len(task.Spec.Controls)+1)
+	for _, name := range task.Spec.Controls {
+		if name != req.Name {
+			controls = append(controls, name)
+		}
+	}
+	if req.Enabled {
+		controls = append(controls, req.Name)
+	}
+	if err := validControls(controls); err != nil {
+		jsonError(w, err, 400)
 		return
 	}
-	podUID := task.Status.WorkerPodUID
-	taskQueue, err := h.taskQueue(r.Context(), task)
-	if err != nil {
+	if slices.Equal(controls, task.Spec.Controls) {
+		jsonOK(w, map[string][]string{"controls": controls})
+		return
+	}
+	patch := client.MergeFrom(task.DeepCopy())
+	task.Spec.Controls = controls
+	if err := h.Client.Patch(r.Context(), task, patch); err != nil {
 		jsonError(w, err, http.StatusServiceUnavailable)
 		return
 	}
-	queue := rabbitmq.ProbeQueue(taskQueue, podUID)
-	if err := h.AMQP.DeclareProbeQueue(queue); err != nil {
-		jsonError(w, fmt.Errorf("control queue could not be declared: %w", err), http.StatusServiceUnavailable)
-		return
+	action := "Turned off " + req.Name
+	if req.Enabled {
+		action = "Turned on " + req.Name
 	}
-	msg := rabbitmq.PromptMessage{Type: "stop", MessageID: randHex(16), PodUID: podUID, ReceivedAt: time.Now().UnixMilli()}
-	if err := h.AMQP.Publish(r.Context(), queue, msg); err != nil {
-		jsonError(w, fmt.Errorf("stop request could not be published"), http.StatusServiceUnavailable)
-		return
-	}
-	h.recordUserAction(r, task, identity, "Stop requested")
-	jsonOK(w, map[string]string{"requestId": msg.MessageID})
+	h.recordUserAction(r, task, identity, action)
+	jsonOK(w, map[string][]string{"controls": controls})
 }
 
-// recordUserAction appends a bounded lifecycle line; the action already
-// succeeded, so a status write failure is not reported to the caller.
-func (h *Handler) recordUserAction(r *http.Request, task *agentsv1alpha1.Task, identity caller, action string) {
-	display := identity.name
-	if display == "" {
-		display = identity.username
-	}
-	content := action
-	if display != "" {
-		content += " by " + display
-	}
-	_ = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		var current agentsv1alpha1.Task
-		if err := h.Client.Get(r.Context(), client.ObjectKeyFromObject(task), &current); err != nil {
-			return err
-		}
-		current.Status.AppendMessage(agentsv1alpha1.TaskMessage{ID: "action:" + randHex(12), Role: "system", Source: "web",
-			Actor: identity.user, Content: content, CreatedAt: metav1.Now()})
-		return h.Client.Status().Update(r.Context(), &current)
-	})
-}
-
-// canDeleteTask requires Kubernetes delete on the Task itself, so the dashboard
-// cannot delete what kubectl could not, unless the spec.access of its Agent,
-// which the caller may already read, admits the caller.
+// stopTurn asks the worker to preserve its partial result and end its
+// container. Its PVC and native session remain available for follow-ups.
 func (h *Handler) canDeleteTask(r *http.Request, identity caller, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) (bool, error) {
 	if agent.Spec.Access != nil {
 		return true, nil
@@ -998,8 +781,6 @@ func (h *Handler) deleteTask(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
-
 func slugify(s string) string {
 	s = strings.ToLower(s)
 	s = nonAlnum.ReplaceAllString(s, "-")
@@ -1027,8 +808,6 @@ func randHex(n int) string {
 
 func boolPtr(b bool) *bool { return &b }
 
-func int32Ptr(v int32) *int32 { return &v }
-
 func jsonOK(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v) //nolint:errcheck
@@ -1038,4 +817,166 @@ func jsonError(w http.ResponseWriter, err error, code int) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(map[string]string{"error": err.Error()}) //nolint:errcheck
+}
+
+var nonAlnum = regexp.MustCompile(`[^a-z0-9]+`)
+
+func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
+	identity, task, ok := h.authorizedTask(w, r, verbRead)
+	if !ok {
+		return
+	}
+	agent, err := h.taskAgent(r.Context(), task)
+	if err != nil || agent == nil {
+		jsonError(w, fmt.Errorf("Agent unavailable"), 503)
+		return
+	}
+	canDelete, err := h.canDeleteTask(r, identity, task, agent)
+	if err != nil {
+		jsonError(w, err, 503)
+		return
+	}
+	item := taskDisplay(task)
+	item.AgentGitHubUsername = agentGitHubUsername(agent)
+	jsonOK(w, taskDetail{taskItem: item, PendingInputs: task.Status.Pending, CanDelete: canDelete, ExternalReferences: taskExternalReferences(task), MCPServers: task.Status.MCPServers, LastTurn: task.Status.LastTurn, LastBuild: task.Status.LastBuild})
+}
+func (h *Handler) sendPrompt(w http.ResponseWriter, r *http.Request) {
+	identity, task, ok := h.authorizedTask(w, r, verbPrompt)
+	if !ok {
+		return
+	}
+	var req sendPromptReq
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req) != nil || strings.TrimSpace(req.Body) == "" || len(req.Body) > 16384 {
+		jsonError(w, fmt.Errorf("prompt required (up to 16384 bytes)"), 400)
+		return
+	}
+	if req.Model != nil && !reflect.DeepEqual(req.Model, task.Spec.Model) {
+		var agent agentsv1alpha1.Agent
+		if err := h.Client.Get(r.Context(), client.ObjectKey{Namespace: task.Namespace, Name: task.Spec.AgentRef}, &agent); err != nil {
+			jsonError(w, err, 503)
+			return
+		}
+		if err := validModelSelection(&agent, req.Model); err != nil {
+			jsonError(w, err, 400)
+			return
+		}
+		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			var current agentsv1alpha1.Task
+			if err := h.mcpReader().Get(r.Context(), client.ObjectKeyFromObject(task), &current); err != nil {
+				return err
+			}
+			if current.UID != task.UID {
+				return fmt.Errorf("Task no longer accepts prompts")
+			}
+			current.Spec.Model = req.Model
+			return h.Client.Update(r.Context(), &current)
+		})
+		if err != nil {
+			jsonError(w, err, 503)
+			return
+		}
+	}
+	id := r.Header.Get("Idempotency-Key")
+	if id == "" {
+		id = randHex(16)
+	}
+	if len(id) > 64 {
+		jsonError(w, fmt.Errorf("invalid Idempotency-Key"), 400)
+		return
+	}
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current agentsv1alpha1.Task
+		if err := h.mcpReader().Get(r.Context(), client.ObjectKeyFromObject(task), &current); err != nil {
+			return err
+		}
+		if current.UID != task.UID {
+			return fmt.Errorf("Task no longer accepts prompts")
+		}
+		for _, input := range current.Status.Pending {
+			if input.ID == id {
+				return nil
+			}
+		}
+		if len(current.Status.Pending) >= 64 {
+			return fmt.Errorf("Task already has 64 pending prompts")
+		}
+		actor := identity.name
+		if actor == "" {
+			actor = identity.username
+		}
+		if actor == "" {
+			actor = identity.user
+		}
+		if len(actor) > 512 {
+			actor = actor[:512]
+		}
+		now := metav1.Now()
+		// Explicit chat reopens the saved conversation; source wakes alone do not.
+		current.Status.Completion = nil
+		current.Status.Pending = append(current.Status.Pending, agentsv1alpha1.TaskInput{ID: id, Actor: actor, Text: req.Body, At: now})
+		current.Status.LastActivityAt = &now
+		return h.Client.Status().Update(r.Context(), &current)
+	})
+	if err != nil {
+		jsonError(w, err, 503)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+func (h *Handler) stopTurn(w http.ResponseWriter, r *http.Request) {
+	identity, task, ok := h.authorizedTask(w, r, verbPrompt)
+	if !ok {
+		return
+	}
+	if task.Status.WorkerPodName != "" {
+		var pod corev1.Pod
+		if err := h.mcpReader().Get(r.Context(), client.ObjectKey{Namespace: task.Namespace, Name: task.Status.WorkerPodName}, &pod); err == nil && string(pod.UID) == task.Status.WorkerPodUID {
+			if err := h.Client.Delete(r.Context(), &pod); err != nil {
+				jsonError(w, err, 503)
+				return
+			}
+		}
+	}
+	h.recordUserAction(r, task, identity, "Stop requested")
+	jsonOK(w, map[string]bool{"stopped": true})
+}
+func (h *Handler) recordUserAction(r *http.Request, task *agentsv1alpha1.Task, identity caller, action string) {
+	log.FromContext(r.Context()).Info("Task control", "namespace", task.Namespace, "task", task.Name, "actor", identity.user, "action", action)
+}
+func taskDisplay(task *agentsv1alpha1.Task) taskItem {
+	item := taskItem{Name: task.Name, Title: task.Spec.Title, Namespace: task.Namespace, AgentName: task.Spec.AgentRef, Phase: string(task.Status.Phase), Reason: task.Status.Reason, Objective: task.Spec.Objective, WorkerPod: task.Status.WorkerPodName, WorkerPodUID: task.Status.WorkerPodUID, Suspended: task.Spec.Suspend, Completed: task.Status.Completed(), DisabledMCPs: task.Spec.DisabledMCPs, Controls: nonNil(task.Spec.Controls), Compactions: task.Status.Compactions, Model: task.Spec.Model, Pending: len(task.Status.Pending), Wakes: len(task.Status.Wakes), CreatedAt: task.CreationTimestamp.Format(time.RFC3339)}
+	if task.Status.Phase == agentsv1alpha1.TaskPhaseRunning {
+		item.Activity = "starting_runtime"
+	} else if task.Status.Phase == agentsv1alpha1.TaskPhasePending {
+		item.Activity = "starting_pod"
+	} else {
+		item.Activity = "stopped"
+	}
+	if task.Status.LastActivityAt != nil {
+		item.LastMessageAt = task.Status.LastActivityAt.Format(time.RFC3339Nano)
+	}
+	if turn := task.Status.LastTurn; turn != nil {
+		item.TurnStartedAt = turn.StartedAt.Format(time.RFC3339Nano)
+		item.TurnID = task.Status.WorkerPodUID
+		item.Summary = turn.Summary
+		if turn.CompletedAt != nil {
+			item.LastResultAt = turn.CompletedAt.Format(time.RFC3339Nano)
+			item.SummaryAt = item.LastResultAt
+		}
+	}
+	return item
+}
+
+// agentPricing collects the Agent's model prices for cost estimates.
+func agentPricing(agent *agentsv1alpha1.Agent) map[string]agentsv1alpha1.ModelPrice {
+	var prices map[string]agentsv1alpha1.ModelPrice
+	for _, provider := range agent.Spec.ModelProviders {
+		for _, price := range provider.Pricing {
+			if prices == nil {
+				prices = map[string]agentsv1alpha1.ModelPrice{}
+			}
+			prices[price.Model] = price
+		}
+	}
+	return prices
 }

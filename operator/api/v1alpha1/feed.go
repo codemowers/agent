@@ -34,8 +34,10 @@ type FeedSpec struct {
 	Interval *metav1.Duration `json:"interval,omitempty"`
 }
 type FeedStatus struct {
-	ETag         string `json:"etag,omitempty"`
-	LastModified string `json:"lastModified,omitempty"`
+	// PendingWakeAt is persisted with new items before bound Tasks are woken.
+	PendingWakeAt *metav1.Time `json:"pendingWakeAt,omitempty"`
+	ETag          string       `json:"etag,omitempty"`
+	LastModified  string       `json:"lastModified,omitempty"`
 	// Items are the most recently seen items, newest first by FirstSeen.
 	// Fetched items absent from them are new.
 	// +kubebuilder:validation:MaxItems=200

@@ -1,42 +1,32 @@
-// Package controller implements the Agent and Task reconcilers.
 package controller
 
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
+	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
 	"github.com/codemowers/agent/operator/internal/mcpcatalog"
-	"github.com/codemowers/agent/operator/internal/rabbitmq"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
-	agentsv1alpha1 "github.com/codemowers/agent/operator/api/v1alpha1"
 )
 
-// AgentReconciler reconciles Agent CRs: counts owned Tasks and updates status.
 type AgentReconciler struct {
 	client.Client
 	APIReader       client.Reader
@@ -59,9 +49,6 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		client.MatchingLabels{"codemowers.ai/agent": agent.Name},
 	); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list tasks: %w", err)
-	}
-	if err := r.removeLegacyAccessBinding(ctx, &agent); err != nil {
-		return ctrl.Result{}, err
 	}
 	probeDue := !agentsv1alpha1.ForgesCurrent(&agent) || agent.Status.TaskCount != len(taskList.Items)
 	if agent.Status.TaskCount == len(taskList.Items) && !probeDue {
@@ -86,25 +73,6 @@ func (r *AgentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	return ctrl.Result{}, nil
 }
 
-func (r *AgentReconciler) removeLegacyAccessBinding(ctx context.Context, agent *agentsv1alpha1.Agent) error {
-	var binding rbacv1.RoleBinding
-	if err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: "agent-access-" + agent.Name}, &binding); err != nil {
-		if errors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("read legacy access binding: %w", err)
-	}
-	for _, owner := range binding.OwnerReferences {
-		if owner.UID == agent.UID && owner.Kind == "Agent" && owner.APIVersion == agentsv1alpha1.GroupVersion.String() {
-			if err := r.Delete(ctx, &binding); err != nil && !errors.IsNotFound(err) {
-				return fmt.Errorf("delete legacy access binding: %w", err)
-			}
-			return nil
-		}
-	}
-	return nil
-}
-
 func (r *AgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentsv1alpha1.Agent{}).
@@ -112,34 +80,23 @@ func (r *AgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// TaskReconciler reconciles Task CRs: manages worker Pod and workspace PVC lifecycle.
 type TaskReconciler struct {
 	client.Client
-	Scheme           *runtime.Scheme
-	AMQP             AMQPManager // nil when RabbitMQ is not configured
-	AMQPURL          string      // injected into worker pods as AMQP_URL
-	WorkerImage      string      // approved runner image injected by deployment/Skaffold
-	ImagePullSecrets []corev1.LocalObjectReference
-	// KubectlTag is the API server version, read at startup, that untagged
-	// kubectl image volumes are pinned to.
-	KubectlTag string
-	// HarnessNamespace hosts the operator and Device bridge Services that
-	// workers of every Agent namespace call.
-	HarnessNamespace string
+	APIReader                    client.Reader
+	Scheme                       *runtime.Scheme
+	WorkerImage                  string
+	ImagePullSecrets             []corev1.LocalObjectReference
+	KubectlTag, HarnessNamespace string
 }
 
 func (r *TaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var task agentsv1alpha1.Task
 	if err := r.Get(ctx, req.NamespacedName, &task); err != nil {
-		if errors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !task.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.finalizeTaskQueue(ctx, &task)
+		return ctrl.Result{}, nil
 	}
-
 	agent, err := r.ownerAgent(ctx, &task)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -149,254 +106,196 @@ func (r *TaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	} else if changed {
 		return ctrl.Result{Requeue: true}, nil
 	}
-	if task.Spec.IdleSeconds == nil || task.Spec.Resources == nil || task.Spec.Model == nil {
+	if task.Spec.Resources == nil {
 		patch := client.MergeFrom(task.DeepCopy())
-		if task.Spec.IdleSeconds == nil {
-			task.Spec.IdleSeconds = int32Ptr(agentsv1alpha1.AgentIdleSeconds(agent))
+		task.Spec.Resources = agentsv1alpha1.AgentWorkerResources(agent)
+		return ctrl.Result{Requeue: true}, r.Patch(ctx, &task, patch)
+	}
+	if task.Status.Phase == "" {
+		patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		task.Status.Phase = agentsv1alpha1.TaskPhaseWaiting
+		if len(task.Status.Pending) == 0 && len(task.Status.Wakes) == 0 && task.Spec.Objective != "" {
+			task.Status.Pending = []agentsv1alpha1.TaskInput{{ID: "objective", Actor: "Objective", Text: task.Spec.Objective, At: metav1.Now()}}
 		}
-		if task.Spec.Resources == nil {
-			task.Spec.Resources = agentsv1alpha1.AgentWorkerResources(agent)
+		return ctrl.Result{Requeue: true}, r.Status().Patch(ctx, &task, patch)
+	}
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods, client.InNamespace(task.Namespace), client.MatchingLabels{"codemowers.ai/task": task.Name}); err != nil {
+		return ctrl.Result{}, err
+	}
+	if task.Status.WorkerPodName != "" && !slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool { return p.Name == task.Status.WorkerPodName }) {
+		reader := r.APIReader
+		if reader == nil {
+			reader = r.Client
 		}
-		if task.Spec.Model == nil {
-			model := agent.Spec.Model
-			task.Spec.Model = &model
-		}
-		if err := r.Patch(ctx, &task, patch); err != nil {
+		var current corev1.Pod
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: task.Status.WorkerPodName}, &current); err == nil && ownedByTask(&current, &task) {
+			pods.Items = append(pods.Items, current)
+		} else if err != nil && !errors.IsNotFound(err) {
 			return ctrl.Result{}, err
+		}
+	}
+	var active *corev1.Pod
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if !ownedByTask(p, &task) {
+			continue
+		}
+		if p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
+			active = p
+			break
+		}
+	}
+	if task.Spec.Suspend || agent.Spec.Suspend || task.Status.Completed() {
+		if active != nil && active.DeletionTimestamp.IsZero() {
+			if err := r.Delete(ctx, active); err != nil && !errors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
+		}
+		return r.setPhase(ctx, &task, agentsv1alpha1.TaskPhasePaused, "Suspended")
+	}
+	if active != nil {
+		if !active.DeletionTimestamp.IsZero() {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		changed := task.Status.WorkerPodName != active.Name || task.Status.WorkerPodUID != string(active.UID)
+		if task.Status.WorkerPodUID != string(active.UID) || task.Status.LastTurn == nil {
+			task.Status.LastTurn = &agentsv1alpha1.TaskTurn{StartedAt: active.CreationTimestamp, Model: podModel(active)}
+			if len(task.Status.Pending) == 0 {
+				at := active.CreationTimestamp
+				task.Status.LastEventTurnAt = &at
+			}
+		}
+		task.Status.WorkerPodName = active.Name
+		task.Status.WorkerPodUID = string(active.UID)
+		phase := agentsv1alpha1.TaskPhaseRunning
+		reason := "PodStarted"
+		if active.Status.Phase != corev1.PodRunning {
+			phase = agentsv1alpha1.TaskPhasePending
+			reason = "StartingPod"
+		}
+		changed = changed || task.Status.Phase != phase || task.Status.Reason != reason
+		task.Status.Phase = phase
+		task.Status.Reason = reason
+		if changed {
+			return ctrl.Result{}, r.Status().Patch(ctx, &task, patch)
+		}
+		return ctrl.Result{}, nil
+	}
+	// Reconcile a terminal Pod once, including a termination-message fallback.
+	if task.Status.WorkerPodUID != "" && task.Status.LastWorkerExit != task.Status.WorkerPodUID {
+		patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		task.Status.LastWorkerExit = task.Status.WorkerPodUID
+		failed := false
+		found := false
+		for _, p := range pods.Items {
+			if string(p.UID) == task.Status.WorkerPodUID && p.Status.Phase == corev1.PodFailed {
+				failed = true
+			}
+		}
+
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if string(p.UID) != task.Status.WorkerPodUID {
+				continue
+			}
+			found = true
+			if task.Status.LastTurn != nil && task.Status.LastTurn.CompletedAt == nil {
+				for _, s := range p.Status.ContainerStatuses {
+					if s.Name == "worker" && s.State.Terminated != nil {
+						var report agentsv1alpha1.TaskTurn
+						if json.Unmarshal([]byte(s.State.Terminated.Message), &report) == nil && report.CompletedAt != nil {
+							task.Status.LastTurn = &report
+						}
+					}
+				}
+				if task.Status.LastTurn.CompletedAt == nil {
+					now := metav1.Now()
+					task.Status.LastTurn.CompletedAt = &now
+					task.Status.LastTurn.FailureReason = "failed"
+					task.Status.LastTurn.Summary = workerExitDescription(p)
+				}
+			}
+		}
+		if !found && task.Status.LastTurn != nil && task.Status.LastTurn.CompletedAt == nil {
+			failed = true
+			now := metav1.Now()
+			task.Status.LastTurn.CompletedAt = &now
+			task.Status.LastTurn.FailureReason = "failed"
+			task.Status.LastTurn.Summary = "Turn Pod disappeared before reporting a result"
+		}
+		if err := r.Status().Patch(ctx, &task, patch); err != nil {
+			return ctrl.Result{}, err
+		}
+		if failed {
+			base := client.MergeFrom(task.DeepCopy())
+			task.Spec.Suspend = true
+			if err := r.Patch(ctx, &task, base); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 		return ctrl.Result{Requeue: true}, nil
 	}
-
-	if task.Status.Completed() && !task.Spec.Suspend {
-		// Completion stops the worker; the operator owns Task specs.
-		patch := client.MergeFrom(task.DeepCopy())
-		task.Spec.Suspend = true
-		if err := r.Patch(ctx, &task, patch); err != nil {
-			return ctrl.Result{}, err
+	retrying := task.Status.Phase == agentsv1alpha1.TaskPhasePaused && task.Status.LastTurn != nil && task.Status.LastTurn.FailureReason != ""
+	if len(task.Status.Pending) == 0 && len(task.Status.Wakes) == 0 && !retrying {
+		return r.setPhase(ctx, &task, agentsv1alpha1.TaskPhaseWaiting, "AwaitingInput")
+	}
+	if len(task.Status.Pending) == 0 && task.Status.LastEventTurnAt != nil {
+		delay := time.Until(task.Status.LastEventTurnAt.Add(agentsv1alpha1.CoalesceWindow(&task, agent)))
+		if delay > 0 {
+			return ctrl.Result{RequeueAfter: delay}, nil
 		}
 	}
-	if task.Spec.Suspend || agent.Spec.Suspend {
-		return r.reconcileSuspended(ctx, &task, agent.Spec.Suspend)
+	if r.WorkerImage == "" {
+		return ctrl.Result{}, fmt.Errorf("runner image is not configured")
 	}
-	coalesceDelay, err := r.flushCoalescedWake(ctx, &task)
-	if err != nil {
+	if err := r.ensureWorkspacePVCs(ctx, &task, agent); err != nil {
 		return ctrl.Result{}, err
 	}
-
-	if len(agent.Spec.VolumeClaimTemplates) > 0 {
-		if err := r.ensureWorkspacePVCs(ctx, &task, agent); err != nil {
-			return ctrl.Result{}, err
-		}
+	sa := agentsv1alpha1.WorkerServiceAccount(agent)
+	mailboxes, ok := r.authorizedMailboxes(ctx, agent, task.Namespace, sa)
+	if !ok {
+		return ctrl.Result{}, fmt.Errorf("Mailbox attachment discovery incomplete")
 	}
-
-	result, err := r.reconcileWorkerPod(ctx, &task, agent)
-	if err == nil && coalesceDelay > 0 && (result.RequeueAfter == 0 || result.RequeueAfter > coalesceDelay) && !result.Requeue {
-		result.RequeueAfter = coalesceDelay
+	servers, ok := r.authorizedMCPServers(ctx, task.Namespace, sa)
+	if !ok {
+		return ctrl.Result{}, fmt.Errorf("MCP attachment discovery incomplete")
 	}
-	// RBAC changes trigger no reconcile, so a running worker's attachments
-	// are rechecked periodically.
-	if err == nil && task.Status.Phase == agentsv1alpha1.TaskPhaseRunning && !result.Requeue &&
-		(result.RequeueAfter == 0 || result.RequeueAfter > attachmentRecheckInterval) {
-		result.RequeueAfter = attachmentRecheckInterval
+	if _, _, err := agent.TaskModel(&task); err != nil {
+		return r.setPhase(ctx, &task, agentsv1alpha1.TaskPhasePending, "UnknownModelProvider")
 	}
-	return result, err
-}
-
-const taskQueueFinalizer = "codemowers.ai/task-queue"
-
-// attachmentRecheckInterval bounds how long a running worker keeps MCP
-// servers and Mailboxes its ServiceAccount no longer holds, or lacks new ones.
-const attachmentRecheckInterval = time.Minute
-
-// trackTaskQueue records a Task queue before it is declared, so deleting the
-// Task deletes the queue too.
-func (r *TaskReconciler) trackTaskQueue(ctx context.Context, task *agentsv1alpha1.Task, queue string) error {
-	return trackTaskQueue(ctx, r.Client, r.AMQP, task, queue)
-}
-
-func trackTaskQueue(ctx context.Context, c client.Client, amqp AMQPManager, task *agentsv1alpha1.Task, queue string) error {
-	if !controllerutil.ContainsFinalizer(task, taskQueueFinalizer) {
-		patch := client.MergeFrom(task.DeepCopy())
-		controllerutil.AddFinalizer(task, taskQueueFinalizer)
-		if err := c.Patch(ctx, task, patch); err != nil {
-			return fmt.Errorf("add Task queue finalizer: %w", err)
-		}
-	}
-	if task.Status.Queue == queue {
-		return nil
-	}
-	patch := client.MergeFrom(task.DeepCopy())
-	previous := task.Status.Queue
-	task.Status.Queue = queue
-	if err := c.Status().Patch(ctx, task, patch); err != nil {
-		return fmt.Errorf("record Task queue: %w", err)
-	}
-	if previous != "" && amqp != nil {
-		// A changed worker ServiceAccount renames the queue.
-		return amqp.DeleteQueue(previous)
-	}
-	return nil
-}
-
-func (r *TaskReconciler) finalizeTaskQueue(ctx context.Context, task *agentsv1alpha1.Task) error {
-	if !controllerutil.ContainsFinalizer(task, taskQueueFinalizer) {
-		return nil
-	}
-	if task.Status.Queue != "" {
-		if r.AMQP == nil {
-			return fmt.Errorf("RabbitMQ unavailable to delete Task queue")
-		}
-		if err := r.AMQP.DeleteQueue(task.Status.Queue); err != nil {
-			return fmt.Errorf("delete Task queue: %w", err)
-		}
-	}
-	patch := client.MergeFrom(task.DeepCopy())
-	controllerutil.RemoveFinalizer(task, taskQueueFinalizer)
-	return r.Patch(ctx, task, patch)
-}
-
-// flushCoalescedWake ends expired event windows. A window that collected more
-// events sends one follow-up prompt and opens the next window, so a busy key
-// wakes its Task at most once per window; a quiet one closes. Task status is
-// durable, so a restart does not lose a deadline or a trailing wake. It
-// returns the delay until the next open window ends.
-func (r *TaskReconciler) flushCoalescedWake(ctx context.Context, task *agentsv1alpha1.Task) (time.Duration, error) {
-	var next time.Duration
-	var expired []string
-	for key, window := range task.Status.Events.Windows {
-		if delay := time.Until(window.Until.Time); delay > 0 {
-			if next == 0 || delay < next {
-				next = delay
-			}
-			continue
-		}
-		expired = append(expired, key)
-	}
-	if len(expired) == 0 {
-		return next, nil
-	}
-	slices.Sort(expired)
-	patch := client.MergeFrom(task.DeepCopy())
-	for _, key := range expired {
-		window := task.Status.Events.Windows[key]
-		if window.Trailing {
-			if r.AMQP == nil {
-				return 0, fmt.Errorf("RabbitMQ unavailable for coalesced wake")
-			}
-			agent, err := r.ownerAgent(ctx, task)
-			if err != nil {
-				return 0, err
-			}
-			queue := agentsv1alpha1.TaskQueue(task, agent)
-			if err := r.trackTaskQueue(ctx, task, queue); err != nil {
-				return 0, err
-			}
-			if err := r.AMQP.DeclareQueue(queue); err != nil {
-				return 0, err
-			}
-			sum := sha256.Sum256([]byte(key))
-			if err := r.AMQP.Publish(ctx, queue, rabbitmq.PromptMessage{
-				Type: "event", Body: "New events on " + key + " — read the latest updates and decide what to do next.", RoutingKey: key,
-				MessageID:  fmt.Sprintf("coalesce-%s-%x-%d", task.UID, sum[:8], window.Until.Unix()),
-				ReceivedAt: time.Now().UnixMilli(),
-			}); err != nil {
-				return 0, err
-			}
-			task.Status.Events.WakePending = true
-			task.Status.Events.Windows[key] = agentsv1alpha1.EventWindow{Binding: window.Binding,
-				Until: metav1.NewTime(time.Now().Add(agentsv1alpha1.CoalesceWindow(task, agent)))}
-			continue
-		}
-		delete(task.Status.Events.Windows, key)
-	}
-	if err := r.Status().Patch(ctx, task, patch); err != nil {
-		return 0, err
-	}
-	for _, window := range task.Status.Events.Windows {
-		if delay := time.Until(window.Until.Time); delay > 0 && (next == 0 || delay < next) {
-			next = delay
-		}
-	}
-	return next, nil
-}
-
-// reconcileSuspended stops the worker of a Task suspended by itself or, with
-// agentSuspended, by its Agent.
-func (r *TaskReconciler) reconcileSuspended(ctx context.Context, task *agentsv1alpha1.Task, agentSuspended bool) (ctrl.Result, error) {
-	// Check the recorded UID before touching a Pod with a reused name.
-	if task.Status.WorkerPodName != "" {
-		var pod corev1.Pod
-		err := r.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: task.Status.WorkerPodName}, &pod)
-		if err == nil {
-			if !ownedByTask(&pod, task) {
-				return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseFailed, "WorkerOwnerMismatch")
-			}
-			if task.Status.WorkerPodUID != "" && task.Status.WorkerPodUID != string(pod.UID) {
-				return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseFailed, "WorkerUIDMismatch")
-			}
-			if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-				if changed, err := r.recordWorkerResults(ctx, task, &pod); err != nil {
-					return ctrl.Result{}, err
-				} else if changed {
-					return ctrl.Result{Requeue: true}, nil
-				}
-				if err := r.recordWorkerActivity(ctx, task, &pod, "exit", workerExitDescription(&pod)); err != nil {
-					return ctrl.Result{}, err
-				}
-			}
-		} else if !errors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		}
-	}
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(task.Namespace),
-		client.MatchingLabels{"codemowers.ai/task": task.Name}); err != nil {
+	pod := r.buildWorkerPod(workerPodName(agentsv1alpha1.ResourcePrefix(agent), agentsv1alpha1.WorkerPodStem(&task), randSuffix()), &task, agent, sa, mailboxes, servers...)
+	r.pinKubectlImages(pod)
+	if err := r.Create(ctx, pod); err != nil {
 		return ctrl.Result{}, err
 	}
-	stopping := false
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if !ownedByTask(pod, task) || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		stopping = true
-		if pod.DeletionTimestamp == nil {
-			if err := r.recordWorkerActivity(ctx, task, pod, "stop", "Stopping worker "+pod.Name); err != nil {
-				return ctrl.Result{}, err
-			}
-			if err := r.Delete(ctx, pod); err != nil && !errors.IsNotFound(err) {
-				return ctrl.Result{}, err
-			}
-		}
+	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	now := metav1.Now()
+	task.Status.WorkerPodName = pod.Name
+	task.Status.WorkerPodUID = string(pod.UID)
+	task.Status.LastTurn = &agentsv1alpha1.TaskTurn{StartedAt: now, Model: podModel(pod)}
+	task.Status.Phase = agentsv1alpha1.TaskPhasePending
+	task.Status.Reason = "StartingPod"
+	if len(task.Status.Pending) == 0 {
+		task.Status.LastEventTurnAt = &now
 	}
-	if stopping {
-		if _, err := r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePaused, "WorkerStopping"); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-	}
-	if task.Status.WorkerPodName != "" {
-		patch := client.MergeFrom(task.DeepCopy())
-		task.Status.WorkerPodName = ""
-		task.Status.WorkerPodUID = ""
-		if err := r.Status().Patch(ctx, task, patch); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if task.Status.Completed() {
-		return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseCompleted, "CompletedByAgent")
-	}
-	if agentSuspended && !task.Spec.Suspend {
-		return r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePaused, "AgentSuspended")
-	}
-	return r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePaused, "Suspended")
+	return ctrl.Result{}, r.Status().Patch(ctx, &task, patch)
 }
-
+func (r *TaskReconciler) setPhase(ctx context.Context, task *agentsv1alpha1.Task, phase agentsv1alpha1.TaskPhase, reason string) (ctrl.Result, error) {
+	if task.Status.Phase == phase && task.Status.Reason == reason {
+		return ctrl.Result{}, nil
+	}
+	patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	task.Status.Phase = phase
+	task.Status.Reason = reason
+	return ctrl.Result{}, r.Status().Patch(ctx, task, patch)
+}
 func (r *TaskReconciler) ensureWorkspacePVCs(ctx context.Context, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) error {
 	if task.Status.WorkspacePVCs == nil {
 		task.Status.WorkspacePVCs = make(map[string]string)
 	}
-	taskUID8 := string(task.UID)[:8]
+	taskUID8 := string(task.UID)[:min(len(task.UID), 8)]
 	patch := client.MergeFrom(task.DeepCopy())
 	changed := false
 	for _, tmpl := range agent.Spec.VolumeClaimTemplates {
@@ -419,8 +318,18 @@ func (r *TaskReconciler) ensureWorkspacePVCs(ctx context.Context, task *agentsv1
 			},
 			Spec: *spec,
 		}
-		if err := r.Create(ctx, pvc); err != nil && !errors.IsAlreadyExists(err) {
-			return fmt.Errorf("create workspace PVC %q: %w", name, err)
+		if err := r.Create(ctx, pvc); err != nil {
+			if !errors.IsAlreadyExists(err) {
+				return fmt.Errorf("create workspace PVC %q: %w", name, err)
+			}
+			var existing corev1.PersistentVolumeClaim
+			if err := r.Get(ctx, client.ObjectKeyFromObject(pvc), &existing); err != nil {
+				return err
+			}
+			owner := metav1.GetControllerOf(&existing)
+			if owner == nil || owner.UID != task.UID {
+				return fmt.Errorf("workspace PVC name collision: %s", pvcName)
+			}
 		}
 		task.Status.WorkspacePVCs[name] = pvcName
 		changed = true
@@ -434,397 +343,6 @@ func (r *TaskReconciler) ensureWorkspacePVCs(ctx context.Context, task *agentsv1
 // Replace only a worker that has never started and is stuck pulling an old
 // image. Pod updates are unsafe here because admission may inject pull Secrets
 // on UPDATE, which Kubernetes rejects as an immutable field change.
-func (r *TaskReconciler) replaceUnstartedWorkerImage(ctx context.Context, task *agentsv1alpha1.Task, pod *corev1.Pod) (bool, error) {
-	if r.WorkerImage == "" || pod.Status.Phase != corev1.PodPending {
-		return false, nil
-	}
-	oldImage := false
-	for _, container := range pod.Spec.Containers {
-		if container.Name == "worker" && container.Image != r.WorkerImage {
-			oldImage = true
-		}
-	}
-	if !oldImage {
-		return false, nil
-	}
-	blocked := false
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == "worker" && status.State.Waiting != nil {
-			blocked = status.State.Waiting.Reason == "ErrImagePull" || status.State.Waiting.Reason == "ImagePullBackOff"
-		}
-	}
-	if !blocked {
-		return false, nil
-	}
-	if !task.Status.RetryWorker {
-		patch := client.MergeFrom(task.DeepCopy())
-		task.Status.RetryWorker = true
-		if err := r.Status().Patch(ctx, task, patch); err != nil {
-			return false, fmt.Errorf("mark worker image retry: %w", err)
-		}
-	}
-	if pod.DeletionTimestamp == nil {
-		if err := r.recordWorkerActivity(ctx, task, pod, "stop", "Stopping worker "+pod.Name); err != nil {
-			return false, err
-		}
-		if err := r.Delete(ctx, pod); err != nil && !errors.IsNotFound(err) {
-			return false, fmt.Errorf("delete unstarted worker: %w", err)
-		}
-	}
-	return true, nil
-}
-
-func (r *TaskReconciler) reconcileWorkerPod(ctx context.Context, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) (ctrl.Result, error) {
-	if task.Status.WorkerPodName != "" {
-		var pod corev1.Pod
-		err := r.Get(ctx, client.ObjectKey{Namespace: task.Namespace, Name: task.Status.WorkerPodName}, &pod)
-		if err == nil {
-			if !ownedByTask(&pod, task) {
-				return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseFailed, "WorkerOwnerMismatch")
-			}
-			if task.Status.WorkerPodUID != "" && task.Status.WorkerPodUID != string(pod.UID) {
-				return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseFailed, "WorkerUIDMismatch")
-			}
-			if replaced, err := r.replaceUnstartedWorkerImage(ctx, task, &pod); err != nil {
-				return ctrl.Result{}, err
-			} else if replaced {
-				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-			}
-			if stale := pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed &&
-				r.workerStale(ctx, task, agent, &pod); stale {
-				// Replace the worker between turns rather than interrupting one.
-				if task.Status.Activity == "working" {
-					return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-				}
-				if !task.Status.RetryWorker {
-					patch := client.MergeFrom(task.DeepCopy())
-					task.Status.RetryWorker = true
-					if err := r.Status().Patch(ctx, task, patch); err != nil {
-						return ctrl.Result{}, err
-					}
-				}
-				if pod.DeletionTimestamp == nil {
-					if err := r.recordWorkerActivity(ctx, task, &pod, "stop", "Stopping worker "+pod.Name); err != nil {
-						return ctrl.Result{}, err
-					}
-					if err := r.Delete(ctx, &pod); err != nil && !errors.IsNotFound(err) {
-						return ctrl.Result{}, err
-					}
-				}
-				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
-			}
-			if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed {
-				published, err := r.publishRuntimeConfig(ctx, task, agent, &pod)
-				if err != nil {
-					return ctrl.Result{}, err
-				}
-				if published {
-					return ctrl.Result{Requeue: true}, nil
-				}
-			}
-			if pod.Status.Phase == corev1.PodFailed && !task.Status.RetryWorker {
-				if changed, err := r.recordWorkerResults(ctx, task, &pod); err != nil {
-					return ctrl.Result{}, err
-				} else if changed {
-					return ctrl.Result{Requeue: true}, nil
-				}
-				if err := r.recordWorkerActivity(ctx, task, &pod, "exit", workerExitDescription(&pod)); err != nil {
-					return ctrl.Result{}, err
-				}
-				return r.suspendLostWorker(ctx, task, "WorkerFailed")
-			}
-			// If the pod completed and a new wake signal arrived (event consumer
-			// set status.events.wakePending), clear the pod name so we
-			// spawn a fresh worker below. The worker's AMQP queue already holds
-			// the prompt; the new pod will consume it on startup.
-			if (pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed) &&
-				task.Status.Events.WakePending {
-				if changed, err := r.recordWorkerResults(ctx, task, &pod); err != nil {
-					return ctrl.Result{}, err
-				} else if changed {
-					return ctrl.Result{Requeue: true}, nil
-				}
-				if err := r.recordWorkerActivity(ctx, task, &pod, "exit", workerExitDescription(&pod)); err != nil {
-					return ctrl.Result{}, err
-				}
-				if r.AMQP == nil {
-					return r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePending, "RabbitMQUnavailable")
-				}
-				depth, err := r.AMQP.QueueDepth(agentsv1alpha1.TaskQueue(task, agent))
-				if err != nil {
-					return ctrl.Result{}, fmt.Errorf("inspect task queue: %w", err)
-				}
-				statPatch := client.MergeFrom(task.DeepCopy())
-				task.Status.Events.WakePending = false
-				if depth == 0 {
-					if err := r.Status().Patch(ctx, task, statPatch); err != nil {
-						return ctrl.Result{}, err
-					}
-					return r.syncPhaseFromPod(ctx, task, &pod)
-				}
-				task.Status.WorkerPodName = ""
-				task.Status.WorkerPodUID = ""
-				if err := r.Status().Patch(ctx, task, statPatch); err != nil {
-					return ctrl.Result{}, err
-				}
-			} else {
-				return r.syncPhaseFromPod(ctx, task, &pod)
-			}
-		} else if !errors.IsNotFound(err) {
-			return ctrl.Result{}, err
-		} else {
-			// A vanished worker requires explicit Resume. Queued prompts stay pending.
-			if !task.Status.RetryWorker {
-				return r.suspendLostWorker(ctx, task, "WorkerDisappeared")
-			}
-			patch := client.MergeFrom(task.DeepCopy())
-			task.Status.RetryWorker = false
-			task.Status.WorkerPodName = ""
-			task.Status.WorkerPodUID = ""
-			if err := r.Status().Patch(ctx, task, patch); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	}
-	// The API may have created a Pod just before the operator lost the status
-	// update. Adopt that exact Task-owned Pod instead of running a second worker
-	// against the same workspace.
-	var candidates corev1.PodList
-	if err := r.List(ctx, &candidates, client.InNamespace(task.Namespace),
-		client.MatchingLabels{"codemowers.ai/task": task.Name}); err != nil {
-		return ctrl.Result{}, err
-	}
-	var existing *corev1.Pod
-	for i := range candidates.Items {
-		pod := &candidates.Items[i]
-		if !ownedByTask(pod, task) || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			continue
-		}
-		if existing != nil {
-			return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseFailed, "MultipleWorkers")
-		}
-		existing = pod
-	}
-	if existing != nil {
-		patch := client.MergeFrom(task.DeepCopy())
-		task.Status.WorkerPodName = existing.Name
-		task.Status.WorkerPodUID = string(existing.UID)
-		if err := r.Status().Patch(ctx, task, patch); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.recordWorkerActivity(ctx, task, existing, "start", "Starting worker "+existing.Name); err != nil {
-			return ctrl.Result{}, err
-		}
-		return r.syncPhaseFromPod(ctx, task, existing)
-	}
-	if r.AMQP == nil || r.AMQPURL == "" {
-		if _, err := r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePending, "RabbitMQUnavailable"); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-	}
-
-	// Ensure the per-task RabbitMQ queue exists and publish the objective once.
-	// The queue is durable so the message survives broker restarts and is waiting
-	// when the worker subscribes. Task status guards against re-publishing on
-	// operator restart.
-	if r.AMQP != nil {
-		queue := agentsv1alpha1.TaskQueue(task, agent)
-		if err := r.trackTaskQueue(ctx, task, queue); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.AMQP.DeclareQueue(queue); err != nil {
-			return ctrl.Result{}, fmt.Errorf("declare task queue: %w", err)
-		}
-		if !task.Status.ObjectivePublished {
-			msg := rabbitmq.PromptMessage{Type: "objective", Body: task.Spec.Objective, MessageID: string(task.UID) + ":objective"}
-			if err := r.AMQP.Publish(ctx, queue, msg); err != nil {
-				return ctrl.Result{}, fmt.Errorf("publish objective: %w", err)
-			}
-			patch := client.MergeFrom(task.DeepCopy())
-			task.Status.ObjectivePublished = true
-			if err := r.Status().Patch(ctx, task, patch); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	}
-
-	workerContainers := 0
-	for _, container := range agent.Spec.Template.Spec.Containers {
-		if container.Name == "worker" {
-			workerContainers++
-		}
-	}
-	if workerContainers != 1 {
-		return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseFailed, "AgentMissingWorkerContainer")
-	}
-	if r.WorkerImage == "" {
-		return r.setPhase(ctx, task, agentsv1alpha1.TaskPhaseFailed, "WorkerImageMissing")
-	}
-
-	podName := workerPodName(agentsv1alpha1.ResourcePrefix(agent), task.Name, randSuffix())
-	sa := agentsv1alpha1.WorkerServiceAccount(agent)
-	mailboxes, _ := r.authorizedMailboxes(ctx, agent, task.Namespace, sa)
-	servers, _ := r.authorizedMCPServers(ctx, task.Namespace, sa)
-	pod := r.buildWorkerPod(podName, task, agent, sa, mailboxes, servers...)
-	r.pinKubectlImages(pod)
-
-	if err := r.Create(ctx, pod); err != nil {
-		// Admission/quota errors are often transient or fixable by the user;
-		// surface the cause and retry rather than terminally failing the Task.
-		log.FromContext(ctx).Error(err, "create worker pod failed", "pod", podName)
-		if _, perr := r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePending, "PodCreateFailed"); perr != nil {
-			return ctrl.Result{}, perr
-		}
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
-	}
-
-	patch := client.MergeFrom(task.DeepCopy())
-	task.Status.WorkerPodName = pod.Name
-	task.Status.WorkerPodUID = string(pod.UID)
-	if err := r.Status().Patch(ctx, task, patch); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.recordWorkerActivity(ctx, task, pod, "start", "Starting worker "+pod.Name); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	return r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePending, "WorkerCreated")
-}
-
-func (r *TaskReconciler) publishRuntimeConfig(ctx context.Context, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent, pod *corev1.Pod) (bool, error) {
-	initial, _ := strconv.ParseInt(pod.Annotations[workerRuntimeGenerationAnnotation], 10, 64)
-	if task.Generation <= initial || task.Generation <= task.Status.RuntimePublishedGeneration {
-		return false, nil
-	}
-	if r.AMQP == nil {
-		return false, fmt.Errorf("RabbitMQ unavailable for runtime configuration")
-	}
-	queue := agentsv1alpha1.TaskQueue(task, agent)
-	if err := r.AMQP.DeclareQueue(queue); err != nil {
-		return false, err
-	}
-	model := agent.Spec.Model
-	if task.Spec.Model != nil {
-		model = *task.Spec.Model
-	}
-	idle := taskIdleSeconds(task, agent)
-	if err := r.AMQP.Publish(ctx, queue, rabbitmq.PromptMessage{
-		Type: "config", Generation: task.Generation, IdleSeconds: &idle, Model: model.Name,
-		DisabledMCPs: append([]string{}, task.Spec.DisabledMCPs...), Objective: task.Spec.Objective,
-	}); err != nil {
-		return false, err
-	}
-	patch := client.MergeFrom(task.DeepCopy())
-	task.Status.RuntimePublishedGeneration = task.Generation
-	if err := r.Status().Patch(ctx, task, patch); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func podReady(pod *corev1.Pod) bool {
-	for _, condition := range pod.Status.Conditions {
-		if condition.Type == corev1.PodReady {
-			return condition.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
-// Unexpected worker loss suspends the Task even when messages are queued.
-// Operator-authorized replacements retain their existing RetryWorker path.
-func (r *TaskReconciler) suspendLostWorker(ctx context.Context, task *agentsv1alpha1.Task, reason string) (ctrl.Result, error) {
-	if !task.Spec.Suspend {
-		patch := client.MergeFrom(task.DeepCopy())
-		task.Spec.Suspend = true
-		if err := r.Patch(ctx, task, patch); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	return r.setPhase(ctx, task, agentsv1alpha1.TaskPhasePaused, reason)
-}
-
-func (r *TaskReconciler) syncPhaseFromPod(ctx context.Context, task *agentsv1alpha1.Task, pod *corev1.Pod) (ctrl.Result, error) {
-	var phase agentsv1alpha1.TaskPhase
-	var reason string
-
-	switch pod.Status.Phase {
-	case corev1.PodPending:
-		phase, reason = agentsv1alpha1.TaskPhasePending, "WorkerPending"
-	case corev1.PodRunning:
-		phase, reason = agentsv1alpha1.TaskPhaseRunning, "WorkerActive"
-		// A ready worker that has not reported a turn yet waits for work.
-		if task.Status.Activity == "starting" && podReady(pod) {
-			// The lock keeps a stale cache from overwriting a reported turn.
-			patch := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
-			task.Status.Activity = "idle"
-			if err := r.Status().Patch(ctx, task, patch); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-	case corev1.PodSucceeded:
-		phase, reason = agentsv1alpha1.TaskPhaseWaiting, "WorkerCompleted"
-	case corev1.PodFailed:
-		phase, reason = agentsv1alpha1.TaskPhaseFailed, "WorkerFailed"
-	default:
-		return ctrl.Result{}, nil
-	}
-	if phase == agentsv1alpha1.TaskPhaseWaiting || phase == agentsv1alpha1.TaskPhaseFailed {
-		if changed, err := r.recordWorkerResults(ctx, task, pod); err != nil {
-			return ctrl.Result{}, err
-		} else if changed {
-			return ctrl.Result{Requeue: true}, nil
-		}
-		if err := r.recordWorkerActivity(ctx, task, pod, "exit", workerExitDescription(pod)); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-
-	return r.setPhase(ctx, task, phase, reason)
-}
-
-func (r *TaskReconciler) recordWorkerResults(ctx context.Context, task *agentsv1alpha1.Task, pod *corev1.Pod) (bool, error) {
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.State.Terminated == nil || status.State.Terminated.Message == "" {
-			continue
-		}
-		var report struct {
-			Summary string `json:"summary"`
-		}
-		if err := json.Unmarshal([]byte(status.State.Terminated.Message), &report); err == nil && report.Summary != "" &&
-			(task.Status.Progress == nil || !strings.HasPrefix(task.Status.Progress.Summary, report.Summary)) {
-			patch := client.MergeFrom(task.DeepCopy())
-			task.Status.Progress = &agentsv1alpha1.TaskProgress{Summary: report.Summary, UpdatedAt: metav1.Now()}
-			if err := r.Status().Patch(ctx, task, patch); err != nil {
-				return false, err
-			}
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (r *TaskReconciler) setPhase(ctx context.Context, task *agentsv1alpha1.Task, phase agentsv1alpha1.TaskPhase, reason string) (ctrl.Result, error) {
-	activity := task.Status.Activity
-	if phase == agentsv1alpha1.TaskPhaseRunning {
-		if activity == "" || activity == "stopped" {
-			activity = "starting"
-		}
-	} else if phase == agentsv1alpha1.TaskPhasePending && task.Status.WorkerPodName != "" {
-		activity = "starting"
-	} else if phase != agentsv1alpha1.TaskPhasePending {
-		activity = "stopped"
-	}
-	if task.Status.Phase == phase && task.Status.Reason == reason && task.Status.Activity == activity {
-		return ctrl.Result{}, nil
-	}
-	patch := client.MergeFrom(task.DeepCopy())
-	task.Status.Phase = phase
-	task.Status.Reason = reason
-	task.Status.Activity = activity
-	return ctrl.Result{}, r.Status().Patch(ctx, task, patch)
-}
 
 func (r *TaskReconciler) ownerAgent(ctx context.Context, task *agentsv1alpha1.Task) (*agentsv1alpha1.Agent, error) {
 	if task.Spec.AgentRef == "" {
@@ -875,23 +393,6 @@ func (r *TaskReconciler) ensureTaskAgentOwnership(ctx context.Context, task *age
 	return true, nil
 }
 
-func taskIdleSeconds(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) int32 {
-	if task.Spec.IdleSeconds != nil {
-		return *task.Spec.IdleSeconds
-	}
-	return agentsv1alpha1.AgentIdleSeconds(agent)
-}
-
-const (
-	workerConfigHashAnnotation        = "codemowers.ai/worker-config-hash"
-	workerAttachmentHashAnnotation    = "codemowers.ai/worker-attachment-hash"
-	workerVersionAnnotation           = "codemowers.ai/operator-worker-version"
-	workerRuntimeGenerationAnnotation = "codemowers.ai/worker-runtime-generation"
-	// Bump when the operator/runner contract requires replacement of every
-	// active worker Pod. The Task informer enqueues existing Tasks at startup.
-	WorkerPodVersion = "41"
-)
-
 func workerResources(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) *corev1.ResourceRequirements {
 	if task.Spec.Resources != nil {
 		return task.Spec.Resources.DeepCopy()
@@ -899,20 +400,6 @@ func workerResources(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) *co
 	return agentsv1alpha1.AgentWorkerResources(agent)
 }
 
-func (r *TaskReconciler) workerConfigHash(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) string {
-	base := workerConfigHash(task, agent)
-	if len(r.ImagePullSecrets) == 0 {
-		return base
-	}
-	data, _ := json.Marshal(struct {
-		Base        string
-		PullSecrets []corev1.LocalObjectReference
-	}{base, r.ImagePullSecrets})
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-// Preserve any pull credentials explicitly selected by the namespace admin.
 func withImagePullSecrets(existing, extra []corev1.LocalObjectReference) []corev1.LocalObjectReference {
 	result := append([]corev1.LocalObjectReference(nil), existing...)
 	for _, secret := range extra {
@@ -921,62 +408,6 @@ func withImagePullSecrets(existing, extra []corev1.LocalObjectReference) []corev
 		}
 	}
 	return result
-}
-
-func workerConfigHash(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) string {
-	return workerConfigHashWithVersion(task, agent, WorkerPodVersion)
-}
-
-// workerConfigHashWithVersion covers what the worker Pod is built from,
-// except attached MCP servers and Mailboxes, which workerAttachmentHash
-// covers because resolving them takes SubjectAccessReviews.
-func workerConfigHashWithVersion(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent, version string) string {
-	model := agent.Spec.Model
-	if task.Spec.Model != nil {
-		model = *task.Spec.Model
-	}
-	data, _ := json.Marshal(struct {
-		Version          string                       `json:"version"`
-		Resources        *corev1.ResourceRequirements `json:"resources"`
-		GitProviders     []agentsv1alpha1.GitProvider `json:"gitProviders"`
-		CheckoutEnv      []corev1.EnvVar              `json:"checkoutEnv"`
-		Backend          string                       `json:"backend"`
-		CredentialSecret string                       `json:"credentialSecret"`
-		CredentialKey    string                       `json:"credentialKey"`
-		BaseURL          string                       `json:"baseURL,omitempty"`
-		Instructions     string                       `json:"instructions,omitempty"`
-		Template         corev1.PodTemplateSpec       `json:"template"`
-	}{version, workerResources(task, agent), agent.Spec.GitProviders, checkoutEnvironment(task, agent), model.Backend, agentsv1alpha1.CredentialSecret(agent), agentsv1alpha1.ModelCredentialKey(model), model.BaseURL, agent.Spec.Instructions, agent.Spec.Template})
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-// workerAttachmentHash covers the MCP servers and Mailboxes attached to a
-// worker Pod.
-func workerAttachmentHash(mailboxes []string, servers []mcpServer) string {
-	data, _ := json.Marshal(struct {
-		Mailboxes []string    `json:"mailboxes"`
-		Servers   []mcpServer `json:"servers"`
-	}{mailboxes, servers})
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-// workerStale reports whether a worker Pod no longer matches its Task and
-// Agent. Attachments are resolved only for a running worker between turns.
-func (r *TaskReconciler) workerStale(ctx context.Context, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent, pod *corev1.Pod) bool {
-	if pod.Annotations[workerConfigHashAnnotation] != r.workerConfigHash(task, agent) {
-		return true
-	}
-	if pod.Status.Phase != corev1.PodRunning || task.Status.Activity == "working" {
-		return false
-	}
-	// A failed lookup must not look like a revoked grant.
-	sa := agentsv1alpha1.WorkerServiceAccount(agent)
-	mailboxes, mailboxesComplete := r.authorizedMailboxes(ctx, agent, task.Namespace, sa)
-	servers, serversComplete := r.authorizedMCPServers(ctx, task.Namespace, sa)
-	return mailboxesComplete && serversComplete &&
-		pod.Annotations[workerAttachmentHashAnnotation] != workerAttachmentHash(mailboxes, servers)
 }
 
 func checkoutEnvironment(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) []corev1.EnvVar {
@@ -1004,34 +435,6 @@ func checkoutEnvironment(task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent)
 	return nil
 }
 
-func (r *TaskReconciler) recordWorkerActivity(ctx context.Context, task *agentsv1alpha1.Task, pod *corev1.Pod, action, content string) error {
-	identity := string(pod.UID)
-	if identity == "" {
-		identity = pod.Name
-	}
-	if action == "exit" && task.Status.LastWorkerExit == identity {
-		return nil
-	}
-	patch := client.MergeFrom(task.DeepCopy())
-	// A clean exit after the operator stopped the worker repeats the stop line.
-	stopped := slices.ContainsFunc(task.Status.Conversation, func(m agentsv1alpha1.TaskMessage) bool { return m.ID == "worker-stop:"+identity })
-	changed := false
-	if action != "exit" || pod.Status.Phase == corev1.PodFailed || !stopped {
-		changed = task.Status.AppendMessage(agentsv1alpha1.TaskMessage{ID: "worker-" + action + ":" + identity,
-			Role: "system", Source: "operator", Actor: "Operator", Content: content, CreatedAt: metav1.Now()})
-	}
-	if action == "exit" {
-		task.Status.LastWorkerExit = identity
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	return r.Status().Patch(ctx, task, patch)
-}
-
-// workerExitDescription names a clean exit briefly and gives a failure's
-// reason and exit code.
 func workerExitDescription(pod *corev1.Pod) string {
 	if pod.Status.Phase != corev1.PodFailed {
 		return "Worker " + pod.Name + " exited"
@@ -1062,11 +465,10 @@ func workerExitDescription(pod *corev1.Pod) string {
 // ServiceAccount holds the send or read verb, sorted, and whether every
 // lookup succeeded. RBAC is the only attachment knob; an RBAC change replaces
 // a running worker between turns.
+
 func (r *TaskReconciler) authorizedMailboxes(ctx context.Context, agent *agentsv1alpha1.Agent, namespace, sa string) ([]string, bool) {
 	return mcpcatalog.AuthorizedMailboxes(ctx, r.Client, agent, namespace, sa)
 }
-
-type mcpServer = mcpcatalog.Server
 
 func (r *TaskReconciler) authorizedMCPServers(ctx context.Context, namespace, sa string) ([]mcpServer, bool) {
 	return mcpcatalog.AuthorizedServers(ctx, r.Client, namespace, sa)
@@ -1074,6 +476,7 @@ func (r *TaskReconciler) authorizedMCPServers(ctx context.Context, namespace, sa
 
 // KubectlTag returns the release part of an API server version, such as
 // v1.36.5 for v1.36.5+k3s1, since image tags cannot carry build metadata.
+
 func KubectlTag(gitVersion string) (string, error) {
 	tag := regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+`).FindString(gitVersion)
 	if tag == "" {
@@ -1085,180 +488,12 @@ func KubectlTag(gitVersion string) (string, error) {
 // pinKubectlImages tags image volumes such as registry.k8s.io/kubectl, given
 // without a tag or digest, with the API server's version, so workers get a
 // kubectl matching the cluster they run in.
+
 func (r *TaskReconciler) pinKubectlImages(pod *corev1.Pod) {
 	for i := range pod.Spec.Volumes {
 		if image := pod.Spec.Volumes[i].Image; image != nil && strings.HasSuffix(image.Reference, "/kubectl") {
 			image.Reference += ":" + r.KubectlTag
 		}
-	}
-}
-
-func (r *TaskReconciler) buildWorkerPod(name string, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent, sa string, mailboxes []string, servers ...mcpServer) *corev1.Pod {
-	ps := agent.Spec.Template.Spec.DeepCopy()
-	ps.ImagePullSecrets = withImagePullSecrets(ps.ImagePullSecrets, r.ImagePullSecrets)
-
-	// Safety overrides regardless of user-supplied values.
-	ps.RestartPolicy = corev1.RestartPolicyNever
-	ps.HostUsers = boolPtr(false)
-	if ps.ServiceAccountName == "" {
-		ps.ServiceAccountName = sa
-	}
-	if len(agent.Spec.VolumeClaimTemplates) == 0 {
-		ps.Volumes = append(ps.Volumes, corev1.Volume{Name: "workspace", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
-		for i := range ps.Containers {
-			ps.Containers[i].VolumeMounts = append(ps.Containers[i].VolumeMounts,
-				corev1.VolumeMount{Name: "workspace", MountPath: "/workspace"})
-		}
-	}
-
-	for _, tmpl := range agent.Spec.VolumeClaimTemplates {
-		name := tmpl.Metadata.Name
-		pvcName, ok := task.Status.WorkspacePVCs[name]
-		if !ok {
-			continue
-		}
-		ps.Volumes = append(ps.Volumes, corev1.Volume{
-			Name: name,
-			VolumeSource: corev1.VolumeSource{
-				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
-					ClaimName: pvcName,
-				},
-			},
-		})
-	}
-
-	// Execution credentials belong only to the named coding container.
-	opEnv := []corev1.EnvVar{
-		{Name: "TASK_NAME", Value: task.Name},
-		{Name: "TASK_NAMESPACE", Value: task.Namespace},
-		{Name: "AGENT_WORKER_POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}},
-		{Name: "AGENT_NAME", Value: agent.Name},
-		{Name: "AGENT_RESOURCE_PREFIX", Value: agent.Spec.ResourcePrefix},
-		{Name: "AGENT_INSTRUCTIONS", Value: agent.Spec.Instructions},
-		{Name: "AGENT_MODE", Value: "task-worker"},
-		{Name: "AGENT_IDLE_SECONDS", Value: strconv.FormatInt(int64(taskIdleSeconds(task, agent)), 10)},
-		{Name: "AGENT_TASK_GENERATION", Value: strconv.FormatInt(task.Generation, 10)},
-		{Name: "AGENT_TASK_OBJECTIVE", Value: task.Spec.Objective},
-		{Name: "AGENT_OPERATOR_MCP_URL", Value: agentsv1alpha1.OperatorMCPURL(r.HarnessNamespace)},
-		{Name: "AGENT_OPERATOR_MCP_TOKEN_FILE", Value: agentsv1alpha1.WorkerTokenDir + "/agent_operator"},
-		{Name: "AGENT_CREDENTIAL_DIR", Value: agentsv1alpha1.WorkerCredentialDir},
-	}
-	if task.Status.Progress != nil && task.Status.Progress.Summary != "" {
-		opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_PREVIOUS_SUMMARY", Value: task.Status.Progress.Summary})
-	}
-	if task.Status.LastResultAt != nil {
-		opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_LAST_RESULT_AT", Value: task.Status.LastResultAt.Time.Format(time.RFC3339Nano)})
-	} else if task.Status.Progress != nil && !task.Status.Progress.UpdatedAt.IsZero() {
-		opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_LAST_RESULT_AT", Value: task.Status.Progress.UpdatedAt.Time.Format(time.RFC3339Nano)})
-	}
-	// One projected token per service, each for the service's own audience,
-	// so no service can replay a token against another.
-	token := func(audience, path string) corev1.VolumeProjection {
-		return corev1.VolumeProjection{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
-			Audience: audience, ExpirationSeconds: int64Ptr(3600), Path: path}}
-	}
-	tokens := []corev1.VolumeProjection{
-		token(agentsv1alpha1.ServiceAudience(agentsv1alpha1.OperatorMCPURL(r.HarnessNamespace)), "agent_operator"),
-		token(agentsv1alpha1.RabbitMQAudience, "rabbitmq"),
-	}
-	endpoints := make([]agentsv1alpha1.MCPEndpoint, len(servers))
-	for i, server := range servers {
-		endpoints[i] = agentsv1alpha1.MCPEndpoint{Name: server.Name, URL: server.URL, Description: server.Description}
-		switch {
-		case server.Credential:
-			// envFrom delivers the key; a worker without it leaves the server
-			// out rather than failing.
-			endpoints[i].TokenEnv = agentsv1alpha1.MCPTokenEnv(server.Name)
-		case server.Audience != "":
-			endpoints[i].TokenFile = agentsv1alpha1.WorkerTokenDir + "/mcp/" + server.Name
-			tokens = append(tokens, token(server.Audience, "mcp/"+server.Name))
-		}
-	}
-	for _, mailbox := range mailboxes {
-		tokens = append(tokens, token(agentsv1alpha1.ServiceAudience(agentsv1alpha1.MailboxMCPURL(mailbox, task.Namespace)), "mcp/mailbox-"+mailbox))
-	}
-	endpointsJSON, _ := json.Marshal(agentsv1alpha1.WorkerMCPEndpoints(r.HarnessNamespace, task.Namespace, endpoints, mailboxes))
-	opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_MCP_ENDPOINTS", Value: string(endpointsJSON)})
-	disabledJSON, _ := json.Marshal(append([]string{}, task.Spec.DisabledMCPs...))
-	opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_DISABLED_MCPS", Value: string(disabledJSON)})
-	model := agent.Spec.Model
-	if task.Spec.Model != nil {
-		model = *task.Spec.Model
-	}
-	// The backend's key is required explicitly: envFrom skips missing keys.
-	opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_BACKEND", Value: model.Backend},
-		corev1.EnvVar{Name: agentsv1alpha1.ModelCredentialEnv(model.Backend), ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: agentsv1alpha1.CredentialSecret(agent)}, Key: agentsv1alpha1.ModelCredentialKey(model)}}})
-	if model.Name != "" {
-		opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_MODEL", Value: model.Name})
-	}
-	if model.BaseURL != "" {
-		opEnv = append(opEnv, corev1.EnvVar{Name: "AGENT_MODEL_BASE_URL", Value: model.BaseURL})
-	}
-	opEnv = append(opEnv, forgeCredentialEnv(agent)...)
-	opEnv = append(opEnv, checkoutEnvironment(task, agent)...)
-	if r.AMQPURL != "" {
-		opEnv = append(opEnv,
-			corev1.EnvVar{Name: "AMQP_URL", Value: r.AMQPURL},
-			corev1.EnvVar{Name: "TASK_QUEUE", Value: agentsv1alpha1.TaskQueue(task, agent)},
-			corev1.EnvVar{Name: "AGENT_RABBITMQ_TOKEN_FILE", Value: agentsv1alpha1.WorkerTokenDir + "/rabbitmq"},
-		)
-	}
-	for i := range ps.Containers {
-		if ps.Containers[i].Name == "worker" {
-			ps.Containers[i].Image = r.WorkerImage
-			ps.Containers[i].Resources = *workerResources(task, agent)
-			// Operator-set variables replace same-named template ones.
-			managed := make(map[string]bool, len(opEnv))
-			for _, env := range opEnv {
-				managed[env.Name] = true
-			}
-			filtered := ps.Containers[i].Env[:0]
-			for _, env := range ps.Containers[i].Env {
-				if !managed[env.Name] {
-					filtered = append(filtered, env)
-				}
-			}
-			ps.Containers[i].Env = append(filtered, opEnv...)
-			// Every key of the credential Secret, including those for the
-			// worker's own tools, reaches the worker as an environment variable.
-			ps.Containers[i].EnvFrom = append(ps.Containers[i].EnvFrom, corev1.EnvFromSource{
-				SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: agentsv1alpha1.CredentialSecret(agent)}}})
-			ps.Containers[i].VolumeMounts = append(ps.Containers[i].VolumeMounts, corev1.VolumeMount{
-				Name: "agent-tokens", MountPath: agentsv1alpha1.WorkerTokenDir, ReadOnly: true},
-				corev1.VolumeMount{Name: "agent-credentials", MountPath: agentsv1alpha1.WorkerCredentialDir})
-			// The worker serves /metrics and, once its workspace and broker are
-			// ready to take work, /readyz.
-			ps.Containers[i].Ports = append(ps.Containers[i].Ports, corev1.ContainerPort{
-				Name: "metrics", ContainerPort: agentsv1alpha1.WorkerMetricsPort, Protocol: corev1.ProtocolTCP})
-			ps.Containers[i].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
-				Path: "/readyz", Port: intstr.FromString("metrics")}}, PeriodSeconds: 2, FailureThreshold: 1}
-		}
-	}
-	ps.Volumes = append(ps.Volumes, corev1.Volume{Name: "agent-tokens", VolumeSource: corev1.VolumeSource{
-		Projected: &corev1.ProjectedVolumeSource{Sources: tokens}}},
-		// gh, tea and Git credential files the worker writes from its
-		// environment stay in memory, never in the workspace.
-		corev1.Volume{Name: "agent-credentials", VolumeSource: corev1.VolumeSource{
-			EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: resourcePtr("1Mi")}}})
-
-	annotations := make(map[string]string, len(agent.Spec.Template.ObjectMeta.Annotations)+1)
-	for key, value := range agent.Spec.Template.ObjectMeta.Annotations {
-		annotations[key] = value
-	}
-	annotations[workerConfigHashAnnotation] = r.workerConfigHash(task, agent)
-	annotations[workerAttachmentHashAnnotation] = workerAttachmentHash(mailboxes, servers)
-	annotations[workerVersionAnnotation] = WorkerPodVersion
-	annotations[workerRuntimeGenerationAnnotation] = strconv.FormatInt(task.Generation, 10)
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            name,
-			Namespace:       task.Namespace,
-			Labels:          mergeManagedLabels(agent.Spec.Template.ObjectMeta.Labels, task, agent),
-			Annotations:     annotations,
-			OwnerReferences: []metav1.OwnerReference{taskOwnerRef(task)},
-		},
-		Spec: *ps,
 	}
 }
 
@@ -1325,8 +560,8 @@ func ownedByTask(pod *corev1.Pod, task *agentsv1alpha1.Task) bool {
 	return false
 }
 
-func boolPtr(b bool) *bool    { return &b }
-func int32Ptr(n int32) *int32 { return &n }
+func boolPtr(b bool) *bool { return &b }
+
 func int64Ptr(n int64) *int64 { return &n }
 
 func resourcePtr(quantity string) *resource.Quantity {
@@ -1349,10 +584,13 @@ func randSuffix() string {
 
 // workerPodName starts with the Agent's name prefix and leaves room for a Task
 // prefix and a fresh incarnation ID on every worker restart.
+
 func workerPodName(prefix, taskName, incarnation string) string {
-	taskPrefix := strings.TrimRight(taskName[:min(8, len(taskName))], "-")
+	taskPrefix := strings.TrimRight(taskName[:min(13, len(taskName))], "-")
 	if maxPrefixLength := 63 - len(taskPrefix) - len("-") - len(incarnation); len(prefix) > maxPrefixLength {
 		prefix = strings.TrimRight(prefix[:maxPrefixLength-1], "-") + "-"
 	}
 	return prefix + taskPrefix + "-" + incarnation
 }
+
+type mcpServer = mcpcatalog.Server

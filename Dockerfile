@@ -29,27 +29,24 @@ RUN set -e; arch="$(dpkg --print-architecture)"; cd /tmp; \
     fetch "https://storage.googleapis.com/skaffold/releases/v2.25.0/skaffold-linux-${arch}" "skaffold-v2.25.0-linux-${arch}"; \
     install -m 0755 "skaffold-v2.25.0-linux-${arch}" /usr/local/bin/skaffold; \
     rm -rf /tmp/*
-# Claude Code, Codex and OpenCode are pinned in runner/package.json so
-# dependency tooling can update them. OpenCode's own binary is linked
-# directly rather than through its install script; the x64 baseline build
-# also runs on hosts without AVX2.
-COPY runner/package.json runner/package-lock.json /opt/agent-clis/
-RUN cd /opt/agent-clis && npm ci --omit=dev && npm cache clean --force \
-    && ln -s /opt/agent-clis/node_modules/.bin/claude /opt/agent-clis/node_modules/.bin/codex /usr/local/bin/ \
-    && case "$(dpkg --print-architecture)" in amd64) opencode=linux-x64-baseline ;; arm64) opencode=linux-arm64 ;; esac \
-    && ln -s "/opt/agent-clis/node_modules/opencode-${opencode}/bin/opencode" /usr/local/bin/opencode \
-    && opencode --version
+FROM golang:1.27.4 AS go-dependencies
+WORKDIR /build
+COPY operator/go.mod operator/go.sum ./
+RUN go mod download
 
-FROM toolchain AS runtime
-WORKDIR /app
-COPY --from=production-dependencies /app/node_modules ./node_modules
-COPY package.json ./
-COPY src/ ./src/
-# Fail the image build if a worker module or its production dependency is missing.
-RUN node --input-type=module -e "await import('./src/task-worker.js')"
-RUN chmod -R a+rX /app
-EXPOSE 8080
-CMD ["node", "/app/src/task-worker-main.js"]
+FROM go-dependencies AS go-build
+COPY operator/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-operator . \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-webhook ./webhook \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-feeds ./feeds \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-devices ./devicebridge \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-worker ./worker \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/agent-builder ./builder
+
+FROM scratch AS agent
+COPY --from=go-build /out/ /usr/local/bin/
+USER 1000:1000
+ENTRYPOINT ["/usr/local/bin/agent-operator"]
 
 FROM node-runtime AS mailbox
 WORKDIR /app
@@ -61,8 +58,9 @@ USER node
 CMD ["node", "/app/mailbox/imap.js"]
 
 FROM toolchain AS runner
-WORKDIR /app
-COPY --from=runtime /app /app
-RUN go version && skaffold version
-EXPOSE 8080
-CMD ["node", "/app/src/task-worker-main.js"]
+COPY --from=go-build /out/agent-worker /out/agent-builder /usr/local/bin/
+ENV GOTOOLCHAIN=local
+WORKDIR /workspace
+USER 1000:1000
+EXPOSE 9464
+ENTRYPOINT ["/usr/local/bin/agent-worker"]

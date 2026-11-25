@@ -1,0 +1,256 @@
+{{- $builds := .Values.builder.namespace }}
+# The build service runs Skaffold for workers. Kaniko Pods run in the shared
+# builds namespace under its own identity; pushes use a token minted for the
+# calling Agent's ServiceAccount and deploys impersonate it, so that Agent's
+# RBAC decides what is pushed and deployed.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  namespace: {{ $.Release.Namespace }}
+  name: agent-builder
+---
+# Build Pods accept no connections and reach only DNS, the ingress proxy
+# (registry routes) and addresses outside the cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builds
+  namespace: {{ $builds }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.operator.ingressNamespace }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: ::/0
+{{- if .Values.bootstrapRbac }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Namespace }}-agent-builder
+rules:
+  # Identify calling workers like the operator's Agent MCP does.
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get]
+  - apiGroups: [codemowers.ai]
+    resources: [tasks, agents]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-agent-builder
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Namespace }}-agent-builder
+subjects:
+  - kind: ServiceAccount
+    name: agent-builder
+    namespace: {{ .Release.Namespace }}
+---
+# Kaniko Pods, their build context copy and per-build registry credentials.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-builder
+  namespace: {{ $builds }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [""]
+    resources: [pods/exec, pods/attach]
+    verbs: [create, get]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-builder
+  namespace: {{ $builds }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agent-builder
+subjects:
+  - kind: ServiceAccount
+    name: agent-builder
+    namespace: {{ .Release.Namespace }}
+{{- range .Values.builder.agentNamespaces }}
+---
+# Deploy as, and mint registry tokens for, Agent ServiceAccounts of {{ . }}.
+# The service acts only for the ServiceAccount of the authenticated worker Pod.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $.Release.Namespace }}-agent-builder
+  namespace: {{ . }}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [impersonate]
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Namespace }}-agent-builder
+  namespace: {{ . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $.Release.Namespace }}-agent-builder
+subjects:
+  - kind: ServiceAccount
+    name: agent-builder
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: {{ $.Release.Namespace }}
+  name: agent-builder
+spec:
+  selector:
+    app: agent-builder
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# Only workers call the build service; it authenticates each request.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  namespace: {{ $.Release.Namespace }}
+  name: agent-builder
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-builder
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - {key: codemowers.ai/task, operator: Exists}
+      ports:
+        - {protocol: TCP, port: 8080}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: {{ $.Release.Namespace }}
+  name: agent-builder
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-builder
+  template:
+    metadata:
+      labels:
+        app: agent-builder
+    spec:
+      serviceAccountName: agent-builder
+      {{- include "agent.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: builder
+          image: {{ include "agent.image" (list . "agent-runner") }}
+          command: [/usr/local/bin/agent-builder]
+          env:
+            - name: HARNESS_NAMESPACE
+              value: {{ .Release.Namespace }}
+            - name: BUILD_NAMESPACE
+              value: {{ $builds }}
+            - name: REGISTRY_HOST
+              value: {{ required "builder.registryHost is required" .Values.builder.registryHost | quote }}
+            - name: PATH
+              value: /opt/tools/kubectl/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+            - name: TMPDIR
+              value: /tmp
+            {{- with .Values.builder.cacheRepo }}
+            - name: CACHE_REPO
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.builder.cacheSecretName }}
+            - name: CACHE_DOCKER_CONFIG
+              value: /var/run/cache-registry/config.json
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+          resources:
+            {{- toYaml .Values.builder.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: kubectl
+              mountPath: /opt/tools/kubectl
+              readOnly: true
+            {{- if .Values.builder.cacheSecretName }}
+            - name: cache-registry
+              mountPath: /var/run/cache-registry
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: kubectl
+          image:
+            reference: {{ .Values.builder.kubectlImage | quote }}
+            pullPolicy: IfNotPresent
+        {{- with .Values.builder.cacheSecretName }}
+        - name: cache-registry
+          secret:
+            secretName: {{ . }}
+        {{- end }}

@@ -17,8 +17,8 @@ jobs:
         with:
           version: v3.20.0
       - run: |
-          helm lint chart --set operator.apiResource=https://example.test/api
-          helm template agent-ci chart --set operator.apiResource=https://example.test/api > "$RUNNER_TEMP/agent.yaml"
+          helm lint chart --set operator.apiResource=https://example.test/api --set builder.registryHost=registry.example.test
+          helm template agent-ci chart --set operator.apiResource=https://example.test/api --set builder.registryHost=registry.example.test > "$RUNNER_TEMP/agent.yaml"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             helm package chart --destination "$RUNNER_TEMP" \
               --version "${GITHUB_REF_NAME#v}" --app-version "$GITHUB_REF_NAME"
@@ -51,12 +51,9 @@ jobs:
       fail-fast: false
       matrix:
         image:
-          - {name: agent-worker, context: ., file: Dockerfile, target: runner}
+          - {name: agent, context: ., file: Dockerfile, target: agent}
+          - {name: agent-runner, context: ., file: Dockerfile, target: runner}
           - {name: agent-mailbox, context: ., file: Dockerfile, target: mailbox}
-          - {name: agent-operator, context: operator, file: operator/Dockerfile}
-          - {name: agent-devices, context: operator, file: operator/devicebridge/Dockerfile}
-          - {name: agent-feeds, context: operator, file: operator/feeds/Dockerfile}
-          - {name: agent-webhook, context: webhook, file: webhook/Dockerfile}
         arch: [amd64, arm64]
         include:
           - arch: amd64
@@ -126,7 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [agent-worker, agent-mailbox, agent-operator, agent-devices, agent-feeds, agent-webhook]
+        image: [agent, agent-runner, agent-mailbox]
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -191,18 +188,18 @@ jobs:
           grep -Fxq 'imageDigests: {}' "$RUNNER_TEMP/chart/values.yaml"
           sed -i "s|^imageRepository:.*|imageRepository: ghcr.io/$owner|" "$RUNNER_TEMP/chart/values.yaml"
           sed -i 's/^imageDigests: {}$/imageDigests:/' "$RUNNER_TEMP/chart/values.yaml"
-          for image in agent-worker agent-mailbox agent-operator agent-devices agent-feeds agent-webhook; do
+          for image in agent agent-runner agent-mailbox; do
             digest="$(cat "release-digests/$image")"
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             sed -i "/^imageDigests:$/a\\  $image: $digest" "$RUNNER_TEMP/chart/values.yaml"
           done
-          helm lint "$RUNNER_TEMP/chart" --set operator.apiResource=https://example.test/api
+          helm lint "$RUNNER_TEMP/chart" --set operator.apiResource=https://example.test/api --set builder.registryHost=registry.example.test
           # Optional components are off by default; render them so every
           # pinned image reference is checked.
           helm template agent-ci "$RUNNER_TEMP/chart" \
-            --set operator.apiResource=https://example.test/api \
+            --set operator.apiResource=https://example.test/api --set builder.registryHost=registry.example.test \
             --set deviceBridge.enabled=true --set feeds.enabled=true > "$RUNNER_TEMP/rendered.yaml"
-          for image in agent-worker agent-mailbox agent-operator agent-devices agent-feeds agent-webhook; do
+          for image in agent agent-runner agent-mailbox; do
             digest="$(cat "release-digests/$image")"
             grep -Fq "ghcr.io/$owner/$image@$digest" "$RUNNER_TEMP/rendered.yaml"
           done

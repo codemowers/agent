@@ -37,7 +37,8 @@ header { min-height: 68px; display: flex; align-items: center; gap: 14px; paddin
 .identity-name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .avatar { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 50%; object-fit: cover; background: var(--raised); border: 1px solid var(--line); }
 #authStatus { color: var(--muted); font-size: 11px; white-space: nowrap; }
-.nav-toggle, .sidebar-close, .sidebar-backdrop { display: none; }
+.sidebar-close, .sidebar-backdrop { display: none; }
+.nav-toggle { display: grid; place-items: center; flex: 0 0 38px; width: 38px; height: 38px; padding: 0; font-size: 22px; }
 main { min-height: 0; display: grid; grid-template-columns: var(--sidebar-width, clamp(30em, 30vw, 35em)) 6px minmax(0, 1fr); }
 aside { grid-column: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; background: var(--surface); }
 #sidebarResize { grid-column: 2; grid-row: 1; cursor: col-resize; touch-action: none; background: var(--line); }
@@ -48,6 +49,15 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
 .sidebar-head h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--bright); }
 .sidebar-actions { display: flex; gap: 8px; }
 .sidebar-agent-slot { display: none; }
+body.sidebar-collapsed main { grid-template-columns: 64px 0 minmax(0, 1fr); }
+body.sidebar-collapsed #sidebarResize { visibility: hidden; }
+body.sidebar-collapsed .sidebar-head { padding: 14px 8px 8px; justify-content: center; }
+body.sidebar-collapsed .sidebar-head h2, body.sidebar-collapsed .task-label, body.sidebar-collapsed .task-meta { display: none; }
+body.sidebar-collapsed #newTaskButton { padding: 6px; font-size: 0; }
+body.sidebar-collapsed #newTaskButton::before { content: '＋'; font-size: 20px; }
+body.sidebar-collapsed .task-list { padding: 0 8px 20px; }
+body.sidebar-collapsed .task-item { padding: 12px; }
+body.sidebar-collapsed .dot { width: 20px; height: 20px; flex-basis: 20px; margin: 0; box-shadow: 0 0 0 3px #ffffff12; }
 .btn-primary, .btn-send { background: var(--accent); color: #102018; border-color: var(--accent); font-weight: 650; }
 .btn-primary:hover, .btn-send:hover { background: #a0ddb4; }
 .btn-danger { background: transparent; border-color: #975d5d; color: #efa7a7; font-size: 12px; }
@@ -63,16 +73,25 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
 .task-name { display: flex; align-items: center; min-width: 0; color: var(--bright); font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
 .task-meta { font-size: 11px; color: var(--muted); margin: 3px 0 0 18px; overflow-wrap: anywhere; }
 .dot { display: inline-block; flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; margin-right: 10px; background: var(--line); }
-.dot-running { background: var(--accent); }
-.dot-pending { background: #e5b454; }
-.dot-waiting { background: #83b9cd; }
-.dot-paused { background: #8b9890; }
-.dot-failed { background: #e97878; }
-.dot-completed { background: #64ab7b; }
+.dot-running { background: #31e875; }
+.dot-pending { background: #ffc329; }
+.dot-waiting { background: #38bfff; }
+.dot-paused { background: #b090e8; }
+.dot-failed { background: #ff575f; }
+.dot-completed { background: #1dbb76; }
 .dot.busy { animation: pulse 1.2s ease-in-out infinite; }
 .spinner { display: inline-block; width: 10px; height: 10px; margin-right: 7px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 50% { opacity: .3; } }
+.chat-tabs { display: flex; gap: 6px; margin-top: 10px; }
+.chat-tabs [aria-selected="true"] { color: var(--accent); border-color: var(--accent); }
+.build-log { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 ui-monospace, monospace; }
+.build-state { color: var(--accent); margin: 0; }
+.build-error { color: #f3b5b5; white-space: pre-wrap; }
+.context-note { color: var(--muted); margin: 0; }
+.context-section { min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; }
+.context-section > summary { cursor: pointer; color: var(--bright); }
+.context-content { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.65 ui-monospace, monospace; margin: 12px 0 0; }
 @media (prefers-reduced-motion: reduce) { .dot.busy, .spinner { animation-duration: 3s; } }
 .empty { margin: 64px auto; max-width: 32rem; padding: 0 24px; text-align: center; color: var(--muted); }
 
@@ -91,13 +110,9 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
 .new-task label { display: block; margin: 0 0 7px; color: var(--muted); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
 .new-task input { margin-bottom: 16px; }
 .new-task textarea { min-height: 180px; margin-bottom: 12px; }
-.model-combobox { position: relative; margin-bottom: 16px; }
-.model-combobox input { margin: 0; padding-right: 46px; }
-.model-combobox > button { position: absolute; top: 1px; right: 1px; bottom: 1px; width: 40px; padding: 0; border: 0; border-left: 1px solid var(--line); border-radius: 0 7px 7px 0; }
-.model-options { position: absolute; z-index: 20; top: calc(100% + 4px); left: 0; right: 0; max-height: 260px; overflow-y: auto; padding: 4px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); box-shadow: 0 12px 24px #0008; }
-.model-options button { display: block; width: 100%; padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; text-align: left; }
-.model-options button:hover, .model-options button.active { background: var(--hover); }
-.model-options button small { display: block; color: var(--muted); font-size: 11px; }
+.model-select { margin-bottom: 8px; }
+.model-option-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.model-option-row select { width: auto; padding: 6px 8px; font-size: 12px; }
 .model-note, .draft-note { margin: -8px 0 14px; color: var(--muted); font-size: 12px; }
 .draft-note { margin: 0 0 16px; }
 .agent-capabilities { margin: 0 0 22px; padding: 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--background); }
@@ -128,75 +143,119 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
 .chat-heading { flex: 1 1 100%; min-width: 0; }
 .chat-head h2 { margin: 0; font-size: 17px; font-weight: 600; color: var(--bright); overflow-wrap: anywhere; }
 .chat-head-actions { width: 100%; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
-.mcp-probe { margin-right: auto; display: flex; flex-wrap: wrap; gap: 6px; }
-.mcp-probe button { padding: 5px 9px; font-size: 11px; line-height: 1.3; }
-.mcp-probe .available { border-color: #4a7858; background: #203d2b; color: #a9e9bd; }
-.mcp-probe .available:hover { background: #2a5739; }
-.mcp-probe .unavailable, .mcp-probe .failed { border-color: #975d5d; background: #412626; color: #f3b5b5; }
-.mcp-probe .unavailable:hover, .mcp-probe .failed:hover { background: #593131; }
-.mcp-probe .pending, .mcp-probe .idle { color: var(--muted); }
-.mcp-probe .stale { opacity: .55; }
-.mcp-probe .disabled-mcp { color: var(--muted); text-decoration: line-through; }
-.mcp-probe button::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #7d8a82; vertical-align: 0; }
-.mcp-probe .available::before { background: #4ade80; box-shadow: 0 0 4px #4ade80; }
-.mcp-probe .unavailable::before, .mcp-probe .failed::before { background: #f87171; box-shadow: 0 0 4px #f87171; }
-.mcp-probe .pending::before { background: #fbbf24; }
+.mcp-states { margin-right: auto; display: flex; flex-wrap: wrap; gap: 6px; }
+.mcp-states button { padding: 5px 9px; font-size: 11px; line-height: 1.3; }
+.mcp-states .available { border-color: #4a7858; background: #203d2b; color: #a9e9bd; }
+.mcp-states .available:hover { background: #2a5739; }
+.mcp-states .unavailable, .mcp-states .failed { border-color: #975d5d; background: #412626; color: #f3b5b5; }
+.mcp-states .unavailable:hover, .mcp-states .failed:hover { background: #593131; }
+.mcp-states .pending, .mcp-states .idle { color: var(--muted); }
+.mcp-states .stale { opacity: .55; }
+.mcp-states .disabled-mcp { color: var(--muted); text-decoration: line-through; }
+/* Task controls such as test, build and deploy: on or off, read by the worker. */
+.task-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.task-controls span { color: var(--muted); font-size: 11px; }
+.task-controls button { padding: 5px 9px; font-size: 11px; line-height: 1.3; }
+.task-controls .control-on { border-color: #4a7858; background: #203d2b; color: #a9e9bd; }
+.task-controls .control-off { color: var(--muted); text-decoration: line-through; }
+.new-task-controls { display: flex; flex-wrap: wrap; gap: 14px; margin: 0 0 16px; }
+.new-task .new-task-controls label { display: inline-flex; align-items: center; gap: 6px; margin: 0; color: var(--text); font-size: 13px; letter-spacing: 0; text-transform: none; }
+.new-task-controls input { width: auto; margin: 0; }
+.mcp-states button::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #7d8a82; vertical-align: 0; }
+.mcp-states .available::before { background: #4ade80; box-shadow: 0 0 4px #4ade80; }
+.mcp-states .unavailable::before, .mcp-states .failed::before { background: #f87171; box-shadow: 0 0 4px #f87171; }
+.mcp-states .pending::before { background: #fbbf24; }
 .task-references { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .task-references a, .task-references span { color: var(--accent); font-size: 12px; overflow-wrap: anywhere; }
 .task-references a { text-decoration: none; }
 .task-references a:hover { text-decoration: underline; }
-.task-diagnostics { margin-top: 8px; max-width: 760px; }
-.task-diagnostics summary { width: fit-content; color: var(--accent); cursor: pointer; font-size: 12px; }
-.task-diagnostics-content { max-height: min(42vh, 360px); overflow: auto; margin-top: 8px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .task-command { padding: 8px 0; border-bottom: 1px solid var(--line); }
 .task-command:last-child { border-bottom: 0; }
 .task-command-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 11px; }
 .task-command-head button { padding: 3px 8px; font-size: 11px; }
 .task-command pre { margin: 5px 0 0; overflow-x: auto; color: var(--bright); font: 11px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn-stats { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 10px 24px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.turn-stats strong { color: var(--bright); font-weight: 500; font-variant-numeric: tabular-nums; }
 .chat-history { flex: 1; min-height: 0; overflow-y: auto; padding: 28px 24px; display: flex; flex-direction: column; gap: 18px; }
 .message { width: 100%; min-width: 0; }
-.message.user, .message.external, .message.agent { width: calc(100% - 36px); }
+/* At least 70% of the chat on wide screens; nearly full width on narrow ones,
+   where about 80 characters would not fit anyway. */
+.message.user, .message.external, .message.agent { width: max(70%, min(calc(100% - 36px), calc(80ch + 34px))); }
 .message.user, .message.external { align-self: flex-start; }
 .message.agent { align-self: flex-end; }
 .message.system { align-self: center; max-width: 100%; text-align: center; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.message-meta { color: var(--muted); font-size: 11px; margin: 0 4px 5px; }
+.message-meta { color: var(--muted); font-size: 12px; margin: 0 4px 5px; }
 .message-source-link { color: inherit; text-decoration: none; }
 .message-source-link:hover { text-decoration: underline; }
 .message-author { color: inherit; text-decoration: none; }
 .message-author:hover { color: var(--bright); text-decoration: underline; }
 .message-meta .avatar { width: 24px; height: 24px; vertical-align: middle; margin-right: 7px; }
-.message-body { white-space: pre-wrap; overflow-wrap: anywhere; padding: 13px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); line-height: 1.6; }
-.message.agent .message-body { background: #20372b; border-color: #4a7858; }
+.message-body { white-space: pre-wrap; overflow-wrap: anywhere; padding: 13px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); font-size: 15px; line-height: 1.6; }
+.message.user .message-body { background: #183f62; border-color: #368bc8; }
+.message.external .message-body { background: #493463; border-color: #9870c8; }
+.message.agent .message-body { background: #154c32; border-color: #32a56a; }
 /* The agent avatar sits beside the bubble, in the space the right-aligned bubble leaves. */
 
-.tool-calls { list-style: none; margin: 8px 0 0; padding: 8px 0 0; border-top: 1px solid #4a7858; font-size: 12px; white-space: normal; }
-.tool-call { margin: 2px 0; overflow-wrap: anywhere; }
-.tool-call::before { content: "✓ "; color: var(--accent); }
-.tool-call.running::before { content: "… "; color: var(--muted); }
-.tool-call.failed::before { content: "✗ "; color: #f3b5b5; }
-.tool-args { color: var(--muted); font-family: ui-monospace, monospace; }
+/* Agent turns: one step per model call, older steps folded away. */
+.message-body.steps { white-space: normal; display: flex; flex-direction: column; gap: 10px; }
+.step { min-width: 0; white-space: pre-wrap; }
+.step + .step { padding-top: 10px; border-top: 1px dashed var(--line); }
+.step-head { margin-bottom: 6px; color: var(--muted); font-size: 12px; white-space: normal; }
+.step-divider { color: var(--muted); font-size: 11px; text-align: center; white-space: normal; }
+.earlier-steps > summary { width: fit-content; color: var(--accent); cursor: pointer; font-size: 12px; white-space: normal; }
+.earlier-steps[open] > summary { margin-bottom: 10px; }
+.earlier-steps > .step { margin-bottom: 10px; }
+/* Tool calls: one line each; the full arguments open below. */
+.tool-call { margin: 2px 0; min-width: 0; white-space: normal; }
+.tool-call > summary { display: flex; align-items: baseline; gap: 6px; min-width: 0; cursor: pointer; list-style: none; }
+.tool-call > summary::-webkit-details-marker { display: none; }
+.tool-call > summary::before { content: "✓"; flex: none; color: var(--accent); }
+.tool-call.running > summary::before, .tool-call.queued > summary::before { content: "…"; color: var(--muted); }
+.tool-call.failed > summary::before { content: "✗"; color: #f3b5b5; }
+.tool-name { flex: none; color: var(--bright); font: 13px/1.5 ui-monospace, monospace; }
+.tool-summary { min-width: 0; overflow: hidden; color: var(--muted); font: 13px/1.5 ui-monospace, monospace; white-space: nowrap; text-overflow: ellipsis; }
+.tool-detail { margin: 6px 0 8px 18px; }
+.tool-open { flex: none; margin-left: auto; padding: 1px 8px; font-size: 11px; }
+/* File viewer: tool bodies at full size. */
+.code-dialog { width: min(1100px, calc(100vw - 32px)); height: min(85vh, 900px); padding: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); }
+.code-dialog[open] { display: flex; flex-direction: column; }
+.code-dialog::backdrop { background: #000a; }
+.code-dialog-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.code-dialog-title { min-width: 0; flex: 1; overflow: hidden; color: var(--bright); font: 13px/1.4 ui-monospace, monospace; white-space: nowrap; text-overflow: ellipsis; }
+.code-dialog-head button { padding: 4px 10px; font-size: 12px; }
+.code-dialog-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px; }
+.code-dialog-body .code-view { max-height: none; }
+.code-dialog-body .tool-detail-label { margin-top: 12px; }
+.tool-detail-label { margin: 6px 0 2px; color: var(--muted); font-size: 11px; }
+.code-view { max-height: 420px; margin: 0; padding: 10px; overflow: auto; border-radius: 7px; background: var(--background); font: 13px/1.5 ui-monospace, monospace; white-space: pre; }
+.code-view code { font: inherit; background: none; padding: 0; }
+.hljs-comment, .hljs-quote { color: #7f9a88; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-built_in, .hljs-meta { color: #8fc7f0; }
+.hljs-string, .hljs-regexp, .hljs-addition { color: #b9e3a3; }
+.hljs-number, .hljs-literal, .hljs-symbol { color: #f0c48f; }
+.hljs-variable, .hljs-template-variable, .hljs-attr, .hljs-attribute { color: #e3b3e8; }
+.hljs-title, .hljs-section, .hljs-name, .hljs-type { color: #f2e29b; }
+.hljs-deletion { color: #f3b5b5; }
 .markdown > :first-child { margin-top: 0; }
 .markdown > :last-child { margin-bottom: 0; }
 .markdown p, .markdown ul, .markdown ol, .markdown pre, .markdown blockquote { margin: 0 0 10px; }
 .markdown ul, .markdown ol { padding-left: 22px; }
 .markdown pre { overflow-x: auto; background: var(--background); padding: 10px; border-radius: 7px; }
-.markdown code { font: 12px/1.5 ui-monospace, monospace; background: var(--background); padding: 1px 3px; border-radius: 3px; }
+.markdown code { font: 13px/1.5 ui-monospace, monospace; background: var(--background); padding: 1px 3px; border-radius: 3px; }
 .markdown pre code { padding: 0; }
 .markdown a { color: #a4d5bb; }
 .markdown table { border-collapse: collapse; display: block; overflow-x: auto; }
 .markdown td, .markdown th { border: 1px solid var(--line); padding: 4px 8px; }
 .chat-compose { border-top: 1px solid var(--line); padding: 16px 24px; background: var(--surface); }
 .chat-compose textarea { min-height: 72px; max-height: 40vh; margin: 0; }
+.compose-model-group { display: flex; flex-wrap: wrap; gap: 6px; margin-right: auto; min-width: 0; }
+.compose-model-group select { width: auto; max-width: 100%; padding: 5px 8px; font-size: 12px; }
 .compose-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
 .working-status { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px; color: var(--muted); }
 .message-queued { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; color: var(--muted); }
-.live-thinking { margin-bottom: 12px; color: var(--muted); }
-.live-thinking summary { cursor: pointer; }
-.prompt-inspector { width: min(960px, 90vw); max-height: 90vh; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
-.prompt-inspector::backdrop { background: #0008; }
-.prompt-inspector textarea { width: 100%; height: 55vh; font-family: monospace; white-space: pre; }
-.prompt-inspector-actions { display: flex; gap: 8px; justify-content: flex-end; }
-.compose-hint { color: var(--muted); font-size: 11px; }
+.live-thinking { margin-bottom: 8px; color: var(--muted); white-space: normal; }
+.live-thinking > summary { overflow: hidden; cursor: pointer; white-space: nowrap; text-overflow: ellipsis; }
+.compose-hint { color: var(--muted); font-size: 12px; }
 .chat-compose.read-only { color: var(--muted); font-size: 12px; }
 
 @media (max-width: 900px) {
@@ -215,6 +274,7 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
   .sidebar-backdrop:not([hidden]) { display: block; position: fixed; inset: 0; z-index: 60; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 0; background: #0009; }
   section { height: 100%; }
   .welcome { padding: 24px; }
+  .turn-stats { padding: 10px 20px; }
   .chat-history { padding: 20px; }
   .chat-compose { padding: 14px 20px; }
 }
@@ -230,8 +290,9 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
   .welcome { padding: 18px; }
   .new-task { padding: 16px; }
   .chat-head { padding: 12px 16px; flex-wrap: wrap; }
-  .mcp-probe { justify-content: flex-start; }
+  .mcp-states { justify-content: flex-start; }
   .chat-head h2 { font-size: 15px; }
+  .turn-stats { padding: 10px 16px; }
   .chat-history { padding: 16px; gap: 14px; }
   .message.user, .message.external, .message.agent { width: calc(100% - 16px); }
   .chat-compose { padding: 12px 16px; }
@@ -255,17 +316,18 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
     <div id="draftGallery" class="draft-gallery"></div>
     <div class="new-task">
       <label for="modelSelect">Model version</label>
-      <div class="model-combobox">
-        <input id="modelSelect" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="modelOptions" autocomplete="off" placeholder="Select an Agent first" disabled>
-        <button id="modelToggle" type="button" aria-label="Show model choices" disabled>⌄</button>
-        <div id="modelOptions" class="model-options" role="listbox" hidden></div>
-      </div>
+      <select id="modelSelect" class="model-select" disabled><option value="">Select an Agent first</option></select>
+      <div id="modelOptionRow" class="model-option-row"></div>
       <p id="modelNote" class="model-note"></p>
       <label for="objective">Objective</label>
-      <textarea id="objective" maxlength="128000" placeholder="Describe the work, or choose a draft above."></textarea>
-      <button id="taskContextButton" type="button" onclick="loadTaskContext(true)">Build task text from MCP descriptions</button>
-      <p id="taskContextNote" class="draft-note" role="status"></p>
+      <textarea id="objective" maxlength="16384" placeholder="Describe the work, or choose a draft above."></textarea>
       <p id="draftNote" class="draft-note"></p>
+      <label>Controls</label>
+      <div id="newTaskControls" class="new-task-controls">
+        <label><input type="checkbox" value="test" checked> Test</label>
+        <label><input type="checkbox" value="build" checked> Build</label>
+        <label><input type="checkbox" value="deploy" checked> Deploy</label>
+      </div>
       <div id="agentCapabilities" class="agent-capabilities" aria-live="polite"></div>
       <div id="agentWebhookSetup" aria-live="polite"></div>
       <div class="new-task-actions"><button id="createTaskButton" class="btn-primary" type="button" onclick="createTask()">Start task →</button></div>
@@ -273,15 +335,13 @@ section { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; overflow: hi
   </div></section>
   <section id="detail" tabindex="-1" hidden></section>
 </main>
-<button id="sidebarBackdrop" class="sidebar-backdrop" type="button" aria-label="Close task menu" tabindex="-1" hidden></button>
-<dialog id="promptInspector" class="prompt-inspector" aria-labelledby="promptInspectorTitle">
-  <h2 id="promptInspectorTitle">Worker prompt</h2>
-  <p>The exact prompt sent to the coding CLI. The CLI adds its system instructions, session history and tool schemas.</p>
-  <p id="promptInspectorStatus" role="status"></p>
-  <textarea id="promptInspectorText" readonly aria-label="Exact worker prompt" spellcheck="false"></textarea>
-  <div class="prompt-inspector-actions"><button id="copyWorkerPrompt" type="button" disabled>Copy prompt</button><button id="closePromptInspector" type="button">Close</button></div>
+<dialog id="codeDialog" class="code-dialog" aria-labelledby="codeDialogTitle">
+  <div class="code-dialog-head"><span id="codeDialogTitle" class="code-dialog-title"></span><button id="codeDialogCopy" type="button">Copy</button><button id="codeDialogClose" type="button" aria-label="Close viewer">Close</button></div>
+  <div id="codeDialogBody" class="code-dialog-body"></div>
 </dialog>
+<button id="sidebarBackdrop" class="sidebar-backdrop" type="button" aria-label="Close task menu" tabindex="-1" hidden></button>
 <script src="/markdown.bundle.js"></script>
+<script src="/build-log.js"></script>
 <script src="/taglines.js"></script>
 <script src="/sidebar-resize.js"></script>
 <script>
@@ -291,69 +351,13 @@ let authRedirecting = false, loadPromise = null, refreshPromise = null, streamCo
 let needsAgents = false, needsTasks = false;
 let lastAgents = '', lastTasks = '';
 let currentUser = null, drafts = [], chosenDraft = '';
-let mcpTaskContext = '', contextAgent = '', generatedTaskText = '', contextLoading = false;
-function taskGoal(text) {
-  text = text.trim();
-  return text.startsWith('Goal:\n') ? text.slice(6).split('\n\nAvailable MCP servers:')[0].trim() : text;
-}
-function taskText(goal) {
-  return mcpTaskContext ? `Goal:\n${goal}\n\n${mcpTaskContext}` : goal;
-}
-async function loadTaskContext(force = false) {
-  const agent = activeAgent();
-  if (!agent) return;
-  const key = `${agent.namespace}/${agent.name}`;
-  if (!force && contextAgent === key) return;
-  const objective = document.getElementById('objective');
-  const previous = generatedTaskText;
-  const replace = force || !objective.value.trim() || objective.value === previous;
-  const goal = force ? taskGoal(objective.value) : '';
-  contextAgent = key; contextLoading = true;
-  renderAgentSuspend();
-  const note = document.getElementById('taskContextNote'); note.textContent = 'Loading MCP purposes…';
-  try {
-    const response = await apiFetch(`/api/agents/${encodeURIComponent(agent.namespace)}/${encodeURIComponent(agent.name)}/task-context`);
-    if (!response.ok) throw new Error(await apiError(response));
-    const data = await response.json();
-    if (contextAgent !== key) return;
-    mcpTaskContext = data.context;
-    if (replace && (force || !objective.value.trim() || objective.value === previous)) {
-      generatedTaskText = taskText(goal); objective.value = generatedTaskText;
-    }
-    note.textContent = 'MCP purposes are editable task context. Describe your goal above before starting.';
-  } catch (error) { if (contextAgent === key) note.textContent = error.message; }
-  finally { if (contextAgent === key) { contextLoading = false; renderAgentSuspend(); } }
-}
-let discoveredModels = [], visibleModels = [], activeModelOption = -1;
-let idleCountdownTimer = null;
+// Per Agent: {default, providers: [{name, models, warning}]} from discovery.
+const modelCatalogs = new Map();
+
 // Streamed text of working turns, kept only in this page; the result stores it.
 const turnTexts = new Map();
-async function inspectPrompt(task) {
-  const dialog = document.getElementById('promptInspector');
-  const text = document.getElementById('promptInspectorText');
-  const status = document.getElementById('promptInspectorStatus');
-  const copy = document.getElementById('copyWorkerPrompt');
-  const controller = new AbortController();
-  text.value = ''; copy.disabled = true; status.textContent = 'Reading prompt from worker…';
-  dialog.onclose = () => { controller.abort(); text.value = ''; };
-  document.getElementById('closePromptInspector').onclick = () => dialog.close();
-  copy.onclick = async () => {
-    try { await navigator.clipboard.writeText(text.value); status.textContent = 'Prompt copied'; }
-    catch { text.focus(); text.select(); status.textContent = 'Press Ctrl+C to copy the selected prompt'; }
-  };
-  dialog.showModal();
-  try {
-    const response = await apiFetch(`/api/tasks/${encodeURIComponent(task.namespace)}/${encodeURIComponent(task.name)}/prompt`, {signal: controller.signal});
-    if (!response.ok) throw new Error(await apiError(response, 'Prompt could not be read'));
-    const content = await response.text();
-    if (!dialog.open || controller.signal.aborted) return;
-    text.value = content; copy.disabled = false;
-    status.textContent = `${new TextEncoder().encode(content).length.toLocaleString()} bytes · ${task.namespace}/${task.name}`;
-  } catch (error) { if (!controller.signal.aborted) status.textContent = error.message; }
-}
 const wakePrompt = 'Review the Task objective and recent context, then continue with the next useful step.';
 const status = message => { document.getElementById('authStatus').textContent = message; };
-const backendLabel = backend => ({claude: 'Claude', codex: 'Codex', opencode: 'OpenCode'})[backend] || backend;
 function taskFromURL() {
   const query = new URLSearchParams(location.search);
   const namespace = query.get('namespace'), name = query.get('task');
@@ -372,6 +376,15 @@ const mobileSidebar = matchMedia('(max-width: 900px)');
 const sidebar = document.getElementById('taskSidebar');
 const sidebarToggle = document.getElementById('sidebarToggle');
 const sidebarBackdrop = document.getElementById('sidebarBackdrop');
+let sidebarCollapsed = false;
+try { sidebarCollapsed = localStorage.getItem('agent-operator-sidebar-collapsed') === 'true'; } catch {}
+function applySidebarCollapse() {
+  document.body.classList.toggle('sidebar-collapsed', !mobileSidebar.matches && sidebarCollapsed);
+  if (!mobileSidebar.matches) {
+    sidebarToggle.setAttribute('aria-expanded', String(!sidebarCollapsed));
+    sidebarToggle.setAttribute('aria-label', sidebarCollapsed ? 'Expand task menu' : 'Collapse task menu');
+  }
+}
 // The Agent selector and its suspend button move into the drawer on mobile.
 function placeAgentControl() {
   const controls = [document.querySelector('.active-agent'), document.getElementById('agentSuspend')];
@@ -386,10 +399,16 @@ function setSidebar(open, restoreFocus = false) {
   sidebarBackdrop.hidden = !open;
   sidebar.inert = mobileSidebar.matches && !open;
   document.getElementById('detail').inert = open;
+  applySidebarCollapse();
   if (open) document.getElementById('sidebarClose').focus();
   else if (restoreFocus && mobileSidebar.matches) sidebarToggle.focus();
 }
-sidebarToggle.onclick = () => setSidebar(!document.body.classList.contains('sidebar-open'), true);
+sidebarToggle.onclick = () => {
+  if (mobileSidebar.matches) return setSidebar(!document.body.classList.contains('sidebar-open'), true);
+  sidebarCollapsed = !sidebarCollapsed;
+  try { localStorage.setItem('agent-operator-sidebar-collapsed', String(sidebarCollapsed)); } catch {}
+  applySidebarCollapse();
+};
 document.getElementById('sidebarClose').onclick = () => setSidebar(false, true);
 sidebarBackdrop.onclick = () => setSidebar(false, true);
 mobileSidebar.addEventListener('change', () => {
@@ -419,6 +438,8 @@ document.getElementById('activeAgentSelect').onchange = changeActiveAgent;
 document.getElementById('agentSuspend').onclick = toggleAgentSuspend;
 document.getElementById('identity').onclick = signOut;
 function signOut() {
+ turnController?.abort();turnStreamKey='';
+  contextViews.clear();
   const idToken = tokens?.id_token;
   sessionStorage.removeItem('operator-oidc-tokens');
   sessionStorage.removeItem('operator-oidc-state');
@@ -517,9 +538,8 @@ async function loadIdentity() {
 }
 
 function openWelcome(updateURL = true) {
+ turnController?.abort();turnStreamKey='';
   setSidebar(false);
-  clearInterval(idleCountdownTimer);
-  idleCountdownTimer = null;
   selectedTask = null;
   selectedDetail = null;
   if (updateURL) updateTaskURL();
@@ -537,7 +557,7 @@ function renderDrafts() {
   const blankTitle = document.createElement('strong'); blankTitle.textContent = 'Start from scratch';
   const blankNote = document.createElement('small'); blankNote.textContent = 'Write a new objective.';
   blank.append(blankTitle, blankNote);
-  blank.onclick = () => { chosenDraft = ''; generatedTaskText = taskText(''); document.getElementById('objective').value = generatedTaskText; document.getElementById('draftNote').textContent = ''; renderDrafts(); renderAgentSuspend(); document.getElementById('objective').focus(); };
+  blank.onclick = () => { chosenDraft = ''; document.getElementById('objective').value = ''; document.getElementById('draftNote').textContent = ''; renderDrafts(); renderAgentSuspend(); document.getElementById('objective').focus(); };
   gallery.append(blank);
   for (const draft of drafts) {
     const button = document.createElement('button'); button.type = 'button';
@@ -547,7 +567,7 @@ function renderDrafts() {
     button.append(title, note);
     button.onclick = () => {
       chosenDraft = draft.id;
-      document.getElementById('objective').value = taskText('Implement ' + draft.title + '.\n\n' + draft.content);
+      document.getElementById('objective').value = 'Implement ' + draft.title + '.\n\n' + draft.content;
       document.getElementById('draftNote').textContent = 'Draft text copied into this Task. You can edit it before starting.';
       renderDrafts(); renderAgentSuspend(); document.getElementById('objective').focus();
     };
@@ -562,102 +582,111 @@ async function loadDrafts() {
   renderDrafts();
 }
 
-function closeModelOptions() {
-  const input = document.getElementById('modelSelect');
-  document.getElementById('modelOptions').hidden = true;
-  input.setAttribute('aria-expanded', 'false');
-  input.removeAttribute('aria-activedescendant');
-  activeModelOption = -1;
-}
+const modelLabel = model => model ? `${model.provider} / ${model.name}` : '';
+// Compares provider, model and the request options; key order does not matter.
+const modelKey = model => model ? JSON.stringify([model.provider, model.name, model.effort || '',
+  Object.entries(model.chatTemplateKwargs || {}).sort()]) : '';
+const sameModel = (a, b) => !!a && !!b && modelKey(a) === modelKey(b);
 
-function renderModelOptions(showAll = false) {
-  const input = document.getElementById('modelSelect');
-  const host = document.getElementById('modelOptions');
-  const query = showAll ? '' : input.value.trim().toLowerCase();
-  const defaultLabel = `Agent default (${input.dataset.default || 'CLI default'})`;
-  visibleModels = [{name: '', label: defaultLabel}, ...discoveredModels].filter(model =>
-    !query || model.name.toLowerCase().includes(query) || model.label.toLowerCase().includes(query));
-  host.replaceChildren(...visibleModels.map((model, index) => {
-    const option = document.createElement('button');
-    option.type = 'button'; option.id = `model-option-${index}`; option.setAttribute('role', 'option');
-    option.setAttribute('aria-selected', String(input.value === model.name));
-    option.textContent = model.label;
-    if (model.name && model.label !== model.name) {
-      const id = document.createElement('small'); id.textContent = model.name; option.append(id);
-    }
-    option.onclick = () => { input.value = model.name; closeModelOptions(); input.focus(); };
-    return option;
+// One select per request option advertised by the dashboard API.
+function renderModelOptions(host, catalog, selection) {
+  const provider = catalog?.providers.find(item => item.name === selection?.provider);
+  host.replaceChildren(...(provider?.options || []).map(option => {
+    const select = document.createElement('select');
+    select.dataset.name = option.name; select.dataset.field = option.field;
+    select.setAttribute('aria-label', option.name);
+    select.append(new Option(`${option.name}: default${option.default ? ` (${option.default})` : ''}`, ''));
+    for (const value of option.values) select.append(new Option(`${option.name}: ${value}`, value));
+    select.value = (option.field === 'effort' ? selection?.effort : selection?.chatTemplateKwargs?.[option.name]) || '';
+    return select;
   }));
-  if (!visibleModels.length) {
-    const hint = document.createElement('div'); hint.className = 'capability-note';
-    hint.textContent = 'Press Enter to use the typed model ID.'; host.append(hint);
-  }
-  activeModelOption = -1;
-  input.removeAttribute('aria-activedescendant');
-  host.hidden = false;
-  input.setAttribute('aria-expanded', 'true');
 }
 
-function moveModelOption(direction) {
-  const host = document.getElementById('modelOptions');
-  if (host.hidden) renderModelOptions(true);
-  if (!visibleModels.length) return;
-  activeModelOption = activeModelOption < 0 && direction < 0 ? visibleModels.length - 1
-    : (activeModelOption + direction + visibleModels.length) % visibleModels.length;
-  for (const [index, option] of [...host.querySelectorAll('[role="option"]')].entries()) {
-    option.classList.toggle('active', index === activeModelOption);
-    if (index === activeModelOption) option.scrollIntoView({block: 'nearest'});
+// The model select's provider and name, plus the chosen options. fallback is
+// the model the options apply to when the select shows the Agent default.
+function readModel(select, host, fallback) {
+  const base = selectedModel(select);
+  const model = {...(base || fallback || {})};
+  delete model.effort; delete model.chatTemplateKwargs;
+  const kwargs = {};
+  for (const option of host?.querySelectorAll('select') || []) {
+    if (!option.value) continue;
+    if (option.dataset.field === 'effort') model.effort = option.value;
+    else kwargs[option.dataset.name] = option.value;
   }
-  document.getElementById('modelSelect').setAttribute('aria-activedescendant', `model-option-${activeModelOption}`);
+  if (Object.keys(kwargs).length) model.chatTemplateKwargs = kwargs;
+  if (!base && !model.effort && !model.chatTemplateKwargs) return null;
+  return model.provider ? model : null;
 }
 
-const modelInput = document.getElementById('modelSelect');
-modelInput.addEventListener('input', () => renderModelOptions());
-modelInput.addEventListener('keydown', event => {
-  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-    event.preventDefault(); moveModelOption(event.key === 'ArrowDown' ? 1 : -1);
-  } else if (event.key === 'Enter' && activeModelOption >= 0) {
-    event.preventDefault(); modelInput.value = visibleModels[activeModelOption].name; closeModelOptions();
-  } else if (event.key === 'Escape') closeModelOptions();
-});
-document.getElementById('modelToggle').onclick = () => {
-  if (document.getElementById('modelOptions').hidden) { renderModelOptions(true); modelInput.focus(); }
-  else closeModelOptions();
-};
-document.addEventListener('pointerdown', event => {
-  if (!event.target.closest('.model-combobox')) closeModelOptions();
-});
+async function modelCatalog(agent) {
+  const key = agent.name + '|' + agent.namespace;
+  const config = JSON.stringify(agent.model);
+  const cached = modelCatalogs.get(key);
+  if (cached?.config === config) return cached.request;
+  const request = apiFetch('/api/agents/' + encodeURIComponent(agent.namespace) + '/' + encodeURIComponent(agent.name) + '/models')
+    .then(async response => {
+      if (!response.ok) throw new Error(await apiError(response, 'Model discovery failed'));
+      return response.json();
+    });
+  modelCatalogs.set(key, {config, request});
+  request.catch(() => { if (modelCatalogs.get(key)?.request === request) modelCatalogs.delete(key); });
+  return request;
+}
+
+// Fills a select with each provider's discovered models. Option values are
+// JSON selections; an empty value means the Agent default.
+function fillModelSelect(select, catalog, current, withDefault) {
+  const options = [];
+  if (withDefault) options.push(new Option(`Agent default (${modelLabel(catalog.default)})`, ''));
+  let found = !current;
+  for (const provider of catalog.providers) {
+    const group = document.createElement('optgroup'); group.label = provider.name;
+    for (const model of provider.models) {
+      const selection = {provider: provider.name, name: model.name};
+      const option = new Option(model.label === model.name ? model.name : `${model.label} (${model.name})`, JSON.stringify(selection));
+      if (selection.provider === current?.provider && selection.name === current?.name) { option.selected = true; found = true; }
+      group.append(option);
+    }
+    if (provider.warning) { const option = new Option(provider.warning, ''); option.disabled = true; group.append(option); }
+    options.push(group);
+  }
+  if (!found) { const option = new Option(modelLabel(current), JSON.stringify({provider: current.provider, name: current.name})); option.selected = true; options.unshift(option); }
+  select.replaceChildren(...options);
+  if (!current && withDefault) select.value = '';
+}
+
+function selectedModel(select) {
+  try { return select?.value ? JSON.parse(select.value) : null; } catch { return null; }
+}
 
 async function loadModels() {
   const selector = document.getElementById('activeAgentSelect');
   const modelSelect = document.getElementById('modelSelect');
   const note = document.getElementById('modelNote');
   const selected = selector.value;
-  if (modelSelect.dataset.agent !== selected) modelSelect.value = '';
+  const previous = modelSelect.dataset.agent === selected ? selectedModel(modelSelect) : null;
   modelSelect.dataset.agent = selected;
-  closeModelOptions();
-  discoveredModels = [];
-  modelSelect.disabled = !selected;
-  document.getElementById('modelToggle').disabled = !selected;
-  if (!selected) { modelSelect.placeholder = 'Select an Agent first'; note.textContent = ''; return; }
+  modelSelect.disabled = true;
   const [name, namespace] = selected.split('|');
   const agent = agents.find(item => item.name === name && item.namespace === namespace);
-  modelSelect.dataset.default = agent?.modelName || 'CLI default';
-  modelSelect.placeholder = `Agent default (${agent?.modelName || 'CLI default'})`;
+  document.getElementById('modelOptionRow').replaceChildren();
+  if (!agent) { modelSelect.replaceChildren(new Option('Select an Agent first', '')); note.textContent = ''; return; }
+  modelSelect.replaceChildren(new Option(`Agent default (${modelLabel(agent.model)})`, ''));
   note.textContent = 'Discovering available models…';
   try {
-    const response = await apiFetch('/api/agents/' + encodeURIComponent(namespace) + '/' + encodeURIComponent(name) + '/models');
-    if (!response.ok) throw new Error(await apiError(response, 'Model discovery failed'));
-    const catalog = await response.json();
+    const catalog = await modelCatalog(agent);
     if (selector.value !== selected) return;
-    discoveredModels = catalog.models.filter(model => model.name);
-    note.textContent = backendLabel(catalog.backend) +
-      (catalog.warning ? ' · ' + catalog.warning + ' · enter a model ID manually' : ' · choose a discovered model or enter its ID') +
-      ' · leave blank for the Agent default';
+    fillModelSelect(modelSelect, catalog, previous, true);
+    const optionRow = document.getElementById('modelOptionRow');
+    const showOptions = () => renderModelOptions(optionRow, catalog, selectedModel(modelSelect) || agent.model);
+    modelSelect.onchange = showOptions; showOptions();
+    note.textContent = catalog.providers.some(provider => provider.warning) ? 'Some providers could not be queried' : '';
   } catch (error) {
     if (selector.value !== selected) return;
-    note.textContent = error.message + ' · enter a model ID manually or leave blank for the Agent default';
+    note.textContent = error.message;
   }
+  modelSelect.disabled = false;
 }
 async function apiFetch(path, options = {}) {
   if (tokens.expires_at < Date.now() + 30000) {
@@ -753,10 +782,6 @@ async function runEvents() {
         while ((boundary = pending.indexOf('\n\n')) !== -1) {
           const frame = pending.slice(0, boundary);
           pending = pending.slice(boundary + 2);
-          if (/^event: turn$/m.test(frame)) {
-            showTurnText(frame.match(/^data: (.*)$/m)?.[1]);
-            continue;
-          }
           const event = frame.match(/^event: (agents|tasks)$/m)?.[1];
           if (event) {
             const previousAgents = lastAgents;
@@ -776,20 +801,6 @@ async function runEvents() {
       retry = Math.min(retry * 2, 30000);
       await load(); // Reconcile changes missed while disconnected.
     }
-  }
-}
-
-function showTurnText(data) {
-  let text;
-  try { text = JSON.parse(data); } catch { return; }
-  if (typeof text?.namespace !== 'string' || typeof text.task !== 'string' || typeof text.content !== 'string') return;
-  const key = text.namespace + '/' + text.task;
-  turnTexts.set(key, {turn: text.turn, content: text.content, tools: Array.isArray(text.tools) ? text.tools : [],
-    thinking: typeof text.thinking === 'string' ? text.thinking : '',
-    backend: typeof text.backend === 'string' ? text.backend : '', model: typeof text.model === 'string' ? text.model : '',
-    promptBytes: text.promptBytes, contextTokens: text.contextTokens});
-  if (selectedDetail && selectedDetail.namespace + '/' + selectedDetail.name === key && taskBusy(selectedDetail) === 'Working') {
-    renderDetail(selectedDetail);
   }
 }
 
@@ -820,7 +831,7 @@ function renderAgentSuspend() {
   const button = document.getElementById('agentSuspend');
   const agent = activeAgent();
   const create = document.getElementById('createTaskButton');
-  create.disabled = !agent?.canPrompt || contextLoading || !taskGoal(document.getElementById('objective').value);
+  create.disabled = !agent?.canPrompt || !document.getElementById('objective').value.trim();
   create.title = agent && !agent.canPrompt ? 'Creating Tasks requires the prompt permission on this Agent' : '';
   button.hidden = !agent || !agent.canSuspend && !agent.suspend;
   if (button.hidden) return;
@@ -845,6 +856,10 @@ async function toggleAgentSuspend() {
     if (!response.ok) return alert(await apiError(response));
     await load();
   } finally { button.querySelector('.spinner')?.remove(); renderAgentSuspend(); }
+}
+
+function shellQuote(value) {
+  return `'${String(value).replaceAll('\'', `'"'"'`)}'`;
 }
 
 function copyableCommand(host, label, command) {
@@ -958,7 +973,6 @@ sudo systemctl daemon-reload && sudo systemctl enable --now device-agent`);
 }
 
 function renderAgentCapabilities() {
-  void loadTaskContext();
   const host = document.getElementById('agentCapabilities');
   host.replaceChildren();
   const [name, namespace] = document.getElementById('activeAgentSelect').value.split('|');
@@ -967,9 +981,8 @@ function renderAgentCapabilities() {
   const heading = document.createElement('h2'); heading.textContent = 'Worker settings'; host.append(heading);
   const resources = agent.resources || {};
   const requests = resources.requests || {}, limits = resources.limits || {};
-  const idle = agent.idleSeconds === 0 ? 'shuts down after each response' : `${agent.idleSeconds} seconds`;
   const summary = document.createElement('p'); summary.className = 'capability-summary';
-  summary.textContent = `Idle: ${idle} · CPU request ${requests.cpu || 'unset'}, limit ${limits.cpu || 'unset'} · Memory request ${requests.memory || 'unset'}, limit ${limits.memory || 'unset'}`;
+  summary.textContent = `CPU request ${requests.cpu || 'unset'}, limit ${limits.cpu || 'unset'} · Memory request ${requests.memory || 'unset'}, limit ${limits.memory || 'unset'}`;
   host.append(summary);
   if (!agent.forges?.length) { const note = document.createElement('p'); note.className = 'capability-note'; note.textContent = 'No Git forge is configured for this Agent.'; host.append(note); return; }
   const checked = document.createElement('p'); checked.className = 'capability-note';
@@ -1036,13 +1049,13 @@ function addObjectiveContext(sentence) {
 function renderActiveAgentSelect() {
   const sel = document.getElementById('activeAgentSelect');
   const choices = agents.map(a => ({value: a.name+'|'+a.namespace,
-    label: a.namespace+'/'+a.name}))
+    label: a.title ? `${a.title} (${a.namespace}/${a.name})` : a.namespace+'/'+a.name}))
     .sort((a, b) => a.label.localeCompare(b.label));
   const signature = JSON.stringify(choices);
   if (sel.dataset.choices === signature) {
     const [name, namespace] = sel.value.split('|');
     const agent = agents.find(item => item.name === name && item.namespace === namespace);
-    const modelConfig = JSON.stringify([agent?.backend, agent?.modelName]);
+    const modelConfig = JSON.stringify([agent?.model]);
     if (sel.dataset.modelConfig !== modelConfig) { sel.dataset.modelConfig = modelConfig; loadModels(); }
     renderAgentCapabilities(); renderAgentWebhookSetup(); renderAgentSuspend();
     if (selectedDetail) renderDetail(selectedDetail);
@@ -1055,7 +1068,7 @@ function renderActiveAgentSelect() {
   sel.dataset.choices = signature;
   const [name, namespace] = sel.value.split('|');
   const agent = agents.find(item => item.name === name && item.namespace === namespace);
-  sel.dataset.modelConfig = JSON.stringify([agent?.backend, agent?.modelName]);
+  sel.dataset.modelConfig = JSON.stringify([agent?.model]);
   changeActiveAgent();
 }
 
@@ -1072,11 +1085,14 @@ function renderTaskList() {
     item.className = 'task-item' + (selectedTask?.name === task.name && selectedTask?.namespace === task.namespace ? ' active' : '');
     item.tabIndex = 0;
     item.setAttribute('role', 'button');
+    item.title = `${task.title || task.name} · ${task.completed ? 'Completed' : task.phase || 'Unknown'}`;
+    item.setAttribute('aria-label', item.title);
     item.onclick = () => select(task.namespace, task.name);
     item.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(task.namespace, task.name); } };
     const title = document.createElement('div'); title.className = 'task-name';
-    const dot = document.createElement('span'); dot.className = 'dot dot-' + (task.phase || '').toLowerCase() + (taskBusy(task) ? ' busy' : '');
-    title.append(dot, document.createTextNode(task.title || task.name));
+    const dot = document.createElement('span'); dot.className = 'dot dot-' + (task.completed ? 'completed' : (task.phase || '').toLowerCase()) + (taskBusy(task) ? ' busy' : '');
+    const label = document.createElement('span'); label.className = 'task-label'; label.textContent = task.title || task.name;
+    title.append(dot, label);
     const meta = document.createElement('div'); meta.className = 'task-meta';
     const lastMessage = task.lastMessageAt || task.createdAt;
     meta.textContent = task.name + ' · ' + (task.phase || '—')
@@ -1086,8 +1102,6 @@ function renderTaskList() {
 }
 
 function select(ns, name, updateURL = true) {
-  clearInterval(idleCountdownTimer);
-  idleCountdownTimer = null;
   const task = tasks.find(item => item.namespace === ns && item.name === name);
   if (task) {
     const selector = document.getElementById('activeAgentSelect');
@@ -1108,15 +1122,7 @@ function select(ns, name, updateURL = true) {
   selectedDetail = null;
   if (updateURL) updateTaskURL(ns, name);
   refreshDetail(task || {namespace: ns, name});
-  if (task?.workerPod && task.phase === 'Running') requestMCPProbe(ns, name);
   renderTaskList();
-}
-
-async function requestMCPProbe(ns, name) {
-  try {
-    const response = await apiFetch('/api/tasks/' + encodeURIComponent(ns) + '/' + encodeURIComponent(name) + '/mcp-probe', {method: 'POST'});
-    if (response.ok && selectedTask?.namespace === ns && selectedTask?.name === name) await refreshDetail({namespace: ns, name});
-  } catch (error) { status(error.message); }
 }
 
 function restoreTaskFromURL() {
@@ -1126,78 +1132,61 @@ function restoreTaskFromURL() {
 }
 window.addEventListener('popstate', restoreTaskFromURL);
 
-function shellQuote(value) {
-  return `'${String(value).replaceAll('\'', `'"'"'`)}'`;
-}
-
-function taskDiagnostics(task, wasOpen) {
-  const details = document.createElement('details'); details.className = 'task-diagnostics'; details.open = wasOpen;
-  const summary = document.createElement('summary'); summary.textContent = 'kubectl commands';
-  const content = document.createElement('div'); content.className = 'task-diagnostics-content';
-  const namespace = shellQuote(task.namespace);
-  const name = shellQuote(task.name);
-  const base = `kubectl -n ${namespace}`;
-  const commands = [
-    ['Task status', `${base} get tasks.codemowers.ai ${name} -o json | jq '.status'`],
-    ['Full Task', `${base} get tasks.codemowers.ai ${name} -o yaml`],
-    ['Worker Pods', `${base} get pods -l ${shellQuote(`codemowers.ai/task=${task.name}`)} -o wide`],
-    ['Suspend Task', `${base} patch tasks.codemowers.ai ${name} --type merge -p '{"spec":{"suspend":true}}'`],
-  ];
-  if (!task.completed) commands.push(['Resume Task', `${base} patch tasks.codemowers.ai ${name} --type merge -p '{"spec":{"suspend":false}}'`]);
-  if (task.agentName) commands.push(['Agent status', `${base} get agents.codemowers.ai ${shellQuote(task.agentName)} -o json | jq '.status'`]);
-  if (task.workerPod) commands.push(['Current worker Pod', `${base} describe pod ${shellQuote(task.workerPod)}`]);
-  if (task.agentName) commands.push(['Create a Task for this Agent', `kubectl apply -f - <<'EOF'
-apiVersion: codemowers.ai/v1alpha1
-kind: Task
-metadata:
-  name: replace-with-task-name
-  namespace: ${JSON.stringify(task.namespace)}
-spec:
-  agentRef: ${JSON.stringify(task.agentName)}
-  objective: >-
-    Replace this with the Task objective.
-EOF`]);
-  for (const [label, command] of commands) {
-    copyableCommand(content, label, command);
-  }
-  details.append(summary, content);
-  return details;
-}
-
 // Transitional state worth animating, or '' when the Task is settled.
-function taskBusy(task) {
-  if (task.suspended) return task.workerPod && task.phase === 'Running' ? 'Stopping worker' : '';
-  if (task.completed) return '';
-  if (task.phase === 'Pending') return 'Starting worker';
-  if (task.phase !== 'Running' || !task.workerPod) return '';
-  if (task.activity === 'working') return 'Working';
-  return task.activity === 'idle' ? '' : 'Starting worker';
+function currentTurn(task) {
+  const live = turnTexts.get(`${task.namespace}/${task.name}`);
+  return live?.turn === task.workerPodUid && ['Pending', 'Running'].includes(task.phase) && !task.lastTurn?.completedAt ? live : null;
 }
 
-function appendTurnTranscript(body, live, existing, includeContent = true) {
-    if (live?.thinking?.trim()) {
-      const thinking = document.createElement('details'); thinking.className = 'live-thinking';
-      thinking.open = existing?.querySelector('.live-thinking')?.open ?? true;
-      const label = document.createElement('summary'); label.textContent = 'Thinking';
-      const text = document.createElement('div'); text.append(window.renderAgentMarkdown(live.thinking));
-      thinking.append(label, text); body.append(thinking);
-    }
-    if (includeContent && live?.content?.trim()) body.append(window.renderAgentMarkdown(live.content));
-    // MCP calls of this turn, shown only while it runs: server · tool and arguments.
-    if (live?.tools.length) {
-      const calls = document.createElement('ul'); calls.className = 'tool-calls';
-      for (const call of live.tools) {
-        const item = document.createElement('li'); item.className = 'tool-call ' + call.status;
-        const name = document.createElement('code'); name.textContent = `${call.server} · ${call.tool}`;
-        item.append(name);
-        if (call.args && call.args !== '{}') {
-          const args = document.createElement('span'); args.className = 'tool-args'; args.textContent = call.args;
-          item.append(' ', args);
-        }
-        calls.append(item);
-      }
-      body.append(calls);
-    }
+function buildView(task) {
+  const live = currentTurn(task), result = task.lastBuild;
+  const entries = taskHistories.get(`${task.namespace}/${task.name}`)?.chat?.entries || [];
+  const logs = entries.filter(item => item.event.type === 'build');
+  const latestTurn = logs.findLast(item => item.event.turn_id === task.workerPodUid)?.event.turn_id || logs.at(-1)?.event.turn_id;
+  return {
+    state: live?.buildState || result?.state || 'No builds yet',
+    error: live?.buildState === 'running' ? '' : result?.error,
+    images: result?.images || [],
+    text: live?.build?.length ? live.build.join('\n') : logs.filter(item => item.event.turn_id === latestTurn).map(item => item.event.text || '').join('\n'),
+  };
+}
+
+function taskBusy(task) {
+  if (task.suspended) return task.workerPod && ['Pending', 'Running'].includes(task.phase) ? 'Stopping Pod…' : '';
+  if (task.completed) return '';
+  if (task.phase === 'Pending') return 'Starting Pod…';
+  if (task.phase !== 'Running' || !task.workerPod) return '';
+  if (task.lastTurn?.completedAt) return 'Finishing turn…';
+  const live = currentTurn(task);
+  if (live?.connected === false) return 'Reconnecting to runtime…';
+  if (live?.done) return 'Finishing turn…';
+  return {discovering: 'Reading platform policies', working: 'Working', tools: 'Running tools', processing: 'Processing response', compacting: 'Compacting context', finishing: 'Finishing turn…'}[live?.activity] || 'Starting runtime…';
+}
+
+function agentOf(task) { return agents.find(item => item.name === task.agentName && item.namespace === task.namespace); }
+
+function renderTurnStats(task) {
+  const panel = document.createElement('div'); panel.className = 'turn-stats';
+  panel.setAttribute('aria-label', 'Turn usage and compaction threshold');
+  const live = currentTurn(task);
+  const metrics = live ? live.metrics : task.lastTurn?.metrics;
+  const capacity = live?.modelContext || metrics?.modelContext;
+  const contextLimit = live?.contextLimit || metrics?.contextLimit;
+  if (Number.isSafeInteger(metrics?.durationMs)) {
+    const duration = document.createElement('strong');
+    duration.textContent = `${(metrics.durationMs / 1000).toLocaleString(undefined, {maximumFractionDigits: 1})}s`;
+    panel.append('Turn time ', duration);
+  }
+  if (Number.isSafeInteger(metrics?.contextTokens)) {
+    const context = document.createElement('span');
+    context.textContent = `Context ${metrics.contextTokens.toLocaleString()}${capacity ? ` / ${capacity.toLocaleString()}` : ''} tokens`;
+    panel.append(context);
+  }
+  if (contextLimit) {
+    const threshold = document.createElement('span'); threshold.textContent = `Compaction threshold ${contextLimit.toLocaleString()} tokens`; panel.append(threshold);
+  }
+  panel.hidden = !panel.childNodes.length;
+  return panel;
 }
 
 function spinner(startedAt) {
@@ -1207,363 +1196,553 @@ function spinner(startedAt) {
   return element;
 }
 
-// Idle shutdown and the retention policy matter only while the worker idles;
-// other worker states already show in the timeline and the Task list.
-function idleCountdownText(task, now = Date.now()) {
-  const retained = 'Task retained until deleted';
-  if (task.phase !== 'Running' || !task.workerPod || task.activity !== 'idle' || task.suspended) return '';
-  const timeout = Number(task.idleSeconds);
-  if (timeout === 0) return '';
-  const completedAt = Date.parse(task.lastResultAt || '');
-  if (!Number.isFinite(completedAt) || !Number.isFinite(timeout)) return `Worker idle · shutdown time unavailable · ${retained}`;
-  const remaining = Math.max(0, Math.ceil((completedAt + timeout * 1000 - now) / 1000));
-  if (remaining === 0) return `Idle deadline reached · waiting for worker to stop · ${retained}`;
-  const hours = Math.floor(remaining / 3600), minutes = Math.floor(remaining % 3600 / 60), seconds = remaining % 60;
-  const duration = hours ? `${hours}h ${minutes}m ${seconds}s` : minutes ? `${minutes}m ${seconds}s` : `${seconds}s`;
-  return `Worker idle shutdown in ${duration} · ${retained}`;
+const taskHistories = new Map(), turnTabs = new Map(), contextViews = new Map();
+let turnController = null, turnStreamKey = '';
+
+function contextKey(task) { return `${task.namespace}/${task.name}/${task.workerPodUid || ''}`; }
+
+function loadContext(task, force = false) {
+  const live = currentTurn(task);
+  if (!live?.contextRevision) return;
+  const key = contextKey(task), revision = live.contextRevision;
+  const previous = contextViews.get(key);
+  if (previous?.loading || !force && previous?.revision === revision) return;
+  const record = {...previous, revision, loading: true, error: ''}; contextViews.set(key, record);
+  while (contextViews.size > 4) contextViews.delete(contextViews.keys().next().value);
+  void (async () => {
+    try {
+      const response = await apiFetch(`/api/tasks/${encodeURIComponent(task.namespace)}/${encodeURIComponent(task.name)}/context`);
+      if (!response.ok) throw new Error(await apiError(response, 'Context unavailable'));
+      const data = await response.json();
+      if (data.error) throw new Error(data.error);
+      record.data = data;
+    } catch (error) { record.error = error.message; }
+    finally {
+      record.loading = false;
+      if (!authRedirecting && selectedDetail && contextKey(selectedDetail) === key && turnTabs.get(`${task.namespace}/${task.name}`) === 'context') renderDetail(selectedDetail);
+    }
+  })();
+}
+
+function renderContext(host, task) {
+  const key = contextKey(task), record = contextViews.get(key), data = record?.data, live = currentTurn(task);
+  const note = document.createElement('p'); note.className = 'context-note';
+  note.textContent = data ? `Last model request · ${data.model} · ${formatTime(data.at)}${live ? '' : ' · Worker finished; this is the snapshot loaded in this browser.'}` : live ? 'Waiting for a model request context…' : 'Open Context while a turn is running to inspect its model request.';
+  host.append(note);
+  if (live) {
+    const refresh = document.createElement('button'); refresh.type = 'button'; refresh.textContent = record?.loading ? 'Loading…' : 'Refresh context'; refresh.disabled = !!record?.loading || !live.contextRevision;
+    refresh.onclick = () => { loadContext(task, true); renderDetail(task); }; host.append(refresh);
+  }
+  if (record?.error) { const error = document.createElement('p'); error.className = 'build-error'; error.textContent = record.error; host.append(error); }
+  if (data) {
+    const explanation = document.createElement('p'); explanation.className = 'context-note'; explanation.textContent = 'Recognized credentials and opaque binary/signature data are redacted. This view includes tool output and is not written to Task status or logs.'; host.append(explanation);
+    const section = (title, content, open = false) => {
+      const details = keptDetails('context-section', `${key}|${title}`); if (open) details.open = true;
+      const summary = document.createElement('summary'); summary.textContent = title;
+      const pre = document.createElement('pre'); pre.className = 'context-content'; pre.textContent = content;
+      details.append(summary, pre); host.append(details);
+    };
+    const calls = new Map((data.messages || []).flatMap(message => message.content || []).filter(block => block.type === 'tool_use').map(block => [block.id, block]));
+    const callLabel = call => call ? `${call.name} ${toolSummary(call.name, call.input || {})}`.trim() : '';
+    const blocks = content => (content || []).map(block => {
+      if (block.type === 'text') return block.text || '';
+      if (block.type === 'tool_result') return `Tool result ${callLabel(calls.get(block.tool_use_id)) || block.tool_use_id}\n${typeof block.content === 'string' ? block.content : blocks(block.content)}`;
+      if (block.type === 'tool_use') return `Tool call ${callLabel(block)}\n${JSON.stringify(block.input, null, 2)}`;
+      return JSON.stringify(block, null, 2);
+    }).join('\n\n');
+    section('System instructions', blocks(data.system));
+    section(`Tools · ${data.tools?.length || 0}`, JSON.stringify(data.tools || [], null, 2));
+    for (const [index, message] of (data.messages || []).entries()) {
+      const summary = message.content?.some(block => block.type === 'text' && block.text?.startsWith('Previous execution summary:\n'));
+      const tools = (message.content || []).map(block => block.type === 'tool_use' ? callLabel(block) : block.type === 'tool_result' ? callLabel(calls.get(block.tool_use_id)) : '').filter(Boolean);
+      section(`${index + 1}. ${summary ? 'Compaction summary' : [message.role, ...tools].join(' · ')}`, blocks(message.content), summary);
+    }
+  }
+  loadContext(task);
+}
+
+function contextRenderVersion(live) {
+  return JSON.stringify([live?.contextRevision, live?.connected, live?.done, live?.contextLimit, live?.metrics?.contextTokens, live?.metrics?.durationMs, live?.activity]);
+}
+
+async function readSSE(response, receive) {
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let pending = '';
+  for (;;) {
+    const {value, done} = await reader.read();
+    if (done) return;
+    pending += decoder.decode(value, {stream: true});
+    if (pending.length > 33554432) throw new Error('Turn stream frame too large');
+    let boundary;
+    while ((boundary = pending.indexOf('\n\n')) !== -1) {
+      const frame = pending.slice(0, boundary); pending = pending.slice(boundary + 2);
+      const data = frame.match(/^data: (.*)$/m)?.[1];
+      if (data) receive(JSON.parse(data));
+    }
+  }
+}
+
+function applyTurnPatch(live, patch) {
+  const {items: changes = [], build = [], buildReset, ...fields} = patch;
+  // Workers started before patches send whole snapshots.
+  if (changes.some(change => change.i === undefined)) return {...fields, items: changes, build};
+  const next = {...(live || {items: [], build: []}), ...fields};
+  next.items = [...next.items];
+  for (const {i, append, ...change} of changes) {
+    const item = next.items[i];
+    if (!item) { next.items[i] = {...change, text: change.text || ''}; continue; }
+    next.items[i] = {...item, ...(change.state ? {state: change.state} : {}), ...(change.args ? {args: change.args} : {}), text: (item.text || '') + (append || '')};
+  }
+  next.build = buildReset ? [...build] : [...next.build, ...build];
+  return next;
+}
+
+function ensureTurnStream(task) {
+  const key = `${task.namespace}/${task.name}`;
+  const streamKey = task.phase === 'Running' && !task.suspended ? `${key}/${task.workerPodUid}` : '';
+  if (streamKey === turnStreamKey) return;
+  turnController?.abort(); turnController = null; turnStreamKey = streamKey;
+  if (!streamKey) return;
+  const controller = new AbortController(); turnController = controller;
+  void (async () => {
+    while (!controller.signal.aborted && !authRedirecting && turnStreamKey === streamKey) {
+      try {
+        const response = await apiFetch(`/api/tasks/${encodeURIComponent(task.namespace)}/${encodeURIComponent(task.name)}/live`, {signal: controller.signal});
+        if (!response.ok) throw new Error(await apiError(response, 'Live turn unavailable'));
+        // Each connection starts with every item; later events carry only
+        // new items, appended text and changed fields.
+        let live = null;
+        await readSSE(response, patch => {
+          if (controller.signal.aborted) return;
+          const previous = turnTexts.get(key);
+          live = applyTurnPatch(live, patch);
+          const next = {...live, turn: task.workerPodUid, connected: true};
+          turnTexts.set(key, next);
+          if (selectedDetail?.namespace + '/' + selectedDetail?.name === key && (turnTabs.get(key) !== 'context' || contextRenderVersion(previous) !== contextRenderVersion(next))) renderDetail(selectedDetail);
+        });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const previous = turnTexts.get(key);
+          if (previous?.turn === task.workerPodUid) turnTexts.set(key, {...previous, connected: false});
+          if (selectedDetail?.namespace + '/' + selectedDetail?.name === key) renderDetail(selectedDetail);
+          status(error.message);
+        }
+      }
+      if (!controller.signal.aborted) await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  })();
 }
 
 async function refreshDetail(task) {
-  const key = task.namespace + '/' + task.name;
-  const response = await apiFetch('/api/tasks/' + encodeURIComponent(task.namespace) + '/' + encodeURIComponent(task.name));
-  if (!response.ok) {
-    if (selectedTask?.namespace + '/' + selectedTask?.name !== key) return;
-    status(await apiError(response, 'Task unavailable or access denied'));
-    const empty = document.createElement('div'); empty.className = 'empty'; empty.textContent = 'Task unavailable or access denied.';
-    document.getElementById('detail').replaceChildren(empty);
-    return;
-  }
-  const detail = await response.json();
+  const key = `${task.namespace}/${task.name}`;
+  const response = await apiFetch(`/api/tasks/${encodeURIComponent(task.namespace)}/${encodeURIComponent(task.name)}`);
   if (selectedTask?.namespace + '/' + selectedTask?.name !== key) return;
-  selectedDetail = detail;
-  renderDetail(detail);
+  if (!response.ok) { status(await apiError(response, 'Task unavailable')); return; }
+  const detail = await response.json(); selectedDetail = detail;
+  renderDetail(detail); ensureTurnStream(detail);
+  void loadHistory(detail);
+}
+
+async function loadHistory(task) {
+  const key = `${task.namespace}/${task.name}`;
+  const base = `/api/tasks/${encodeURIComponent(task.namespace)}/${encodeURIComponent(task.name)}/history`;
+  const history = taskHistories.get(key) || {};
+  try {
+    const response = await apiFetch(base);
+    if (!response.ok) throw new Error(await apiError(response, 'History unavailable'));
+    history.chat = await response.json(); history.chatError = '';
+  } catch (error) { history.chatError = error.message; }
+  taskHistories.set(key, history);
+  if (selectedDetail?.namespace + '/' + selectedDetail?.name === key) renderDetail(selectedDetail);
+}
+
+function orderedActivities(task) {
+  const key = `${task.namespace}/${task.name}`, saved = taskHistories.get(key)?.chat?.entries || [];
+  const current = currentTurn(task);
+  const activities = [];
+  for (const {event} of saved) {
+    if (current?.items?.length && event.turn_id === current.turn && event.type !== 'result') continue;
+    const base = {turn: event.turn_id, at: event.at};
+    if (event.type === 'user' || event.type === 'wake') activities.push({...base, type: event.type, id:event.input_id, name: event.actor, text: event.text});
+    else if (event.type === 'assistant' || event.type === 'thinking') activities.push({...base, type: event.type === 'assistant' ? 'text' : 'thinking', text: event.text});
+    // Each model call starts with "working"; compaction requests with "compacting".
+    else if (event.type === 'activity' && (event.state === 'working' || event.state === 'compacting')) activities.push({...base, type: 'step', compaction: event.state === 'compacting'});
+    else if (event.type === 'usage') { const step = activities.findLast(item => item.type === 'step' && item.turn === event.turn_id); if (step && !step.metrics) { step.metrics = event.metrics; step.endedAt = event.at; } }
+    else if (event.type === 'system') activities.push({...base, type: 'system', text: event.text});
+    else if (event.type === 'compaction') activities.push({...base, type: 'system', text: `Session compacted · ${Number(event.before || 0).toLocaleString()} → ${Number(event.after || 0).toLocaleString()} context tokens`});
+    else if (event.type === 'tool') {
+      const previous = activities.findLast(item => item.type === 'tool' && item.turn === event.turn_id && item.id === event.id);
+      if (previous) previous.state = event.state;
+      else activities.push({...base, type: 'tool', id: event.id, name: event.name, state: event.state, args: event.arguments ? JSON.stringify(event.arguments) : ''});
+    } else if (event.type === 'result') {
+      activities.push({...base, type: 'result', text: event.turn?.failureReason ? event.text : '', metrics: event.turn?.metrics, model: event.turn?.model});
+    }
+  }
+  if (current?.items?.length) activities.push(...current.items.map(item => ({...item, turn: current.turn})));
+  // The operator delivers the objective as the pending input "objective";
+  // the placeholder carries that id so the pending copy is not shown again.
+  if (!activities.length) activities.push({type: 'user', id: 'objective', name: 'Objective', text: task.objective, at: task.createdAt});
+  if (!current?.items?.length && task.lastTurn?.summary && !saved.some(item => item.event.type === 'result' && item.event.turn_id === task.workerPodUid)) {
+    activities.push({type: 'text', turn: task.workerPodUid, text: task.lastTurn.summary});
+    activities.push({type: 'result', turn: task.workerPodUid, metrics: task.lastTurn.metrics, model: task.lastTurn.model});
+  }
+  for (const input of task.pendingInputs || []) {
+    if (!activities.some(item => item.type === 'user' && item.id === input.id)) activities.push({type:'user',id:input.id,name:input.actor,text:input.text,at:input.at,queued:true});
+  }
+  return activities;
+}
+
+// Expanded thinking, tool calls and earlier steps, so live re-renders keep them open.
+const openDetails = new Set();
+function keptDetails(className, key) {
+  const details = document.createElement('details'); details.className = className; details.open = openDetails.has(key);
+  details.ontoggle = () => { if (details.open) openDetails.add(key); else openDetails.delete(key); };
+  return details;
+}
+
+// Live arguments arrive as a JSON string, logged ones as objects; logs from
+// before structured arguments hold a cut-off string, shown as written.
+function toolArguments(args) {
+  if (args && typeof args === 'object') return args;
+  if (!args) return {};
+  try { const parsed = JSON.parse(args); return parsed && typeof parsed === 'object' ? parsed : {value: args}; } catch { return {value: args}; }
+}
+
+function toolSummary(name, args) {
+  if (typeof args.command === 'string') return args.command.trim().split('\n')[0];
+  const path = args.path || args.file_path || args.filename || args.filePath || args.dir;
+  if (typeof path === 'string') {
+    if (name.endsWith('read_file')) {
+      const filename = path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+      return filename === path ? path : `${filename} · ${path}`;
+    }
+    return path;
+  }
+  return Object.entries(args).filter(([, v]) => ['string', 'number', 'boolean'].includes(typeof v))
+    .slice(0, 3).map(([k, v]) => `${k}=${String(v).split('\n')[0]}`).join(' ');
+}
+
+// Breaks a long one-line shell command after top-level &&, ||, | and ;, where
+// bash accepts a newline, so the result still runs as written. Anything it
+// cannot split safely (quotes, substitutions, groups, heredocs, comments,
+// case arms, existing newlines) is returned unchanged or left intact.
+function formatShell(command) {
+  if (command.length < 80 || command.includes('\n') || command.includes('<<') || command.includes(';;')) return command;
+  const lines = []; let line = '', depth = 0, quote = '', indent = '';
+  const breakAfter = (op, nextIndent) => { lines.push(indent + (line.trim() + op).trim()); line = ''; indent = nextIndent; };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i], next = command[i + 1];
+    if (quote) {
+      line += c;
+      if (c === '\\' && quote !== "'") { line += next ?? ''; i++; }
+      else if (c === quote) quote = '';
+      continue;
+    }
+    if (c === '\\') { line += c + (next ?? ''); i++; continue; }
+    if (c === "'" || c === '"' || c === '`') { quote = c; line += c; continue; }
+    if (c === '#' && (i === 0 || /\s/.test(command[i - 1]))) return command;
+    if (c === '(' || c === '{') depth++;
+    if (c === ')' || c === '}') depth--;
+    if (depth === 0 && c === '&' && next === '&') { breakAfter(' &&', '  '); i++; continue; }
+    if (depth === 0 && c === '|' && next === '|') { breakAfter(' ||', '  '); i++; continue; }
+    if (depth === 0 && c === '|' && next !== '&' && command[i - 1] !== '>') { breakAfter(' |', '  '); continue; }
+    if (depth === 0 && c === ';') { breakAfter(';', ''); continue; }
+    line += c;
+  }
+  if (quote || depth !== 0) return command;
+  if (line.trim()) lines.push(indent + line.trim());
+  return lines.length > 1 ? lines.join('\n') : command;
+}
+
+function toolDetail(name, args) {
+  const detail = document.createElement('div'); detail.className = 'tool-detail';
+  const label = text => { const p = document.createElement('p'); p.className = 'tool-detail-label'; p.textContent = text; return p; };
+  const language = window.agentCodeLanguage(args.path || args.file_path || '');
+  if (typeof args.command === 'string') detail.append(window.renderAgentCode(formatShell(args.command), 'bash'));
+  else if (typeof args.content === 'string') detail.append(window.renderAgentCode(args.content, language));
+  else if (typeof (args.old_str ?? args.old_string) === 'string') {
+    detail.append(label('Replace'), window.renderAgentCode(args.old_str ?? args.old_string, language),
+      label('With'), window.renderAgentCode(args.new_str ?? args.new_string ?? '', language));
+  } else if (typeof args.value === 'string' && Object.keys(args).length === 1) detail.append(window.renderAgentCode(args.value, ''));
+  else detail.append(window.renderAgentCode(JSON.stringify(args, null, 2), 'json'));
+  return detail;
+}
+
+// Opens a tool's command or file body in the viewer dialog.
+function openToolViewer(name, args) {
+  const dialog = document.getElementById('codeDialog');
+  document.getElementById('codeDialogTitle').textContent = `${name} · ${toolSummary(name, args)}`;
+  const detail = toolDetail(name, args); detail.className = '';
+  document.getElementById('codeDialogBody').replaceChildren(detail);
+  const copy = document.getElementById('codeDialogCopy');
+  const text = args.command ?? args.content ?? args.new_str ?? args.new_string ?? JSON.stringify(args, null, 2);
+  copy.textContent = 'Copy';
+  copy.onclick = () => navigator.clipboard?.writeText(String(text)).then(() => { copy.textContent = 'Copied'; }, () => { copy.textContent = 'Copy failed'; });
+  dialog.showModal();
+}
+document.getElementById('codeDialogClose').onclick = () => document.getElementById('codeDialog').close();
+document.getElementById('codeDialog').addEventListener('click', event => { if (event.target.id === 'codeDialog') event.target.close(); });
+
+function renderToolCall(activity, key) {
+  const args = toolArguments(activity.args);
+  const call = keptDetails('tool-call ' + (activity.state || 'queued'), key);
+  const summary = document.createElement('summary');
+  const name = document.createElement('span'); name.className = 'tool-name'; name.textContent = activity.name;
+  const brief = document.createElement('span'); brief.className = 'tool-summary'; brief.textContent = toolSummary(activity.name, args);
+  if (!brief.textContent && activity.name.endsWith('read_file')) brief.textContent = activity.args ? 'Model supplied no file path' : activity.state === 'queued' ? 'Streaming arguments…' : 'File path unavailable';
+  brief.title = brief.textContent;
+  summary.title = `${activity.name} · ${brief.textContent} · ${activity.state || 'queued'}`;
+  summary.append(name, brief);
+  // Commands and file bodies also open at full size.
+  if (['command', 'content', 'old_str', 'old_string'].some(field => typeof args[field] === 'string')) {
+    const open = document.createElement('button'); open.type = 'button'; open.className = 'tool-open'; open.textContent = 'Open';
+    open.setAttribute('aria-label', `Open ${activity.name} in viewer`);
+    open.onclick = event => { event.preventDefault(); event.stopPropagation(); openToolViewer(activity.name, args); };
+    summary.append(open);
+  }
+  call.append(summary);
+  // Build the highlighted view only when opened; long turns hold many calls.
+  const fill = () => { if (call.open && call.childElementCount === 1) call.append(toolDetail(activity.name, args)); };
+  call.addEventListener('toggle', fill); fill();
+  return call;
+}
+
+function stepHeading(step, index) {
+  const parts = [step.compaction ? 'Compaction' : `Step ${index}`];
+  if (step.at && step.endedAt) parts.push(`${Math.max(0, Math.round((Date.parse(step.endedAt) - Date.parse(step.at)) / 1000))}s`);
+  if (step.at) parts.push(formatTime(step.at));
+  return parts.join(' · ');
+}
+
+// Steps visible below "Show earlier steps" in an agent turn.
+const visibleSteps = 3;
+
+function renderAgentTurn(body, items, task, turn) {
+  // History marks each model call; live items get a new step when thinking
+  // or text follows a tool call.
+  const steps = [];
+  let step = null;
+  const begin = marker => { step = {...(marker || {}), explicit: !!marker, items: []}; steps.push(step); };
+  for (const item of items) {
+    if (item.type === 'step') {
+      begin(item);
+      continue;
+    }
+    if (!step || ((item.type === 'thinking' || item.type === 'text') && step.items.at(-1)?.type === 'tool' && !step.explicit)) begin();
+    step.items.push(item);
+  }
+  body.classList.add('steps');
+  const base = `${task.namespace}/${task.name}|${turn}`;
+  const rendered = steps.filter(s => s.items.length || s.compaction).map((s, index) => {
+    const section = document.createElement('section'); section.className = 'step';
+    // The summary request itself; the compaction event after it shows the sizes.
+    if (s.compaction) { section.className = 'step-divider'; section.textContent = stepHeading(s, index + 1); return section; }
+    if (steps.length > 1) { const head = document.createElement('div'); head.className = 'step-head'; head.textContent = stepHeading(s, index + 1); section.append(head); }
+    s.items.forEach((item, n) => {
+      const key = `${base}|${index}|${n}`;
+      if (item.type === 'thinking') {
+        if (!(item.text || '').trim()) {
+          const note = document.createElement('div'); note.className = 'live-thinking';
+          note.textContent = 'Thinking content was not included in this response.';
+          section.append(note);
+          return;
+        }
+        const details = keptDetails('live-thinking', key);
+        const summary = document.createElement('summary');
+        const first = (item.text || '').trim().split('\n').find(line => line.trim()) || '';
+        summary.textContent = first ? `Thinking · ${first.replace(/[#*`_]/g, '').trim()}` : 'Thinking';
+        details.append(summary);
+        const fill = () => { if (details.open && details.childElementCount === 1) details.append(window.renderAgentMarkdown(item.text || '')); };
+        details.addEventListener('toggle', fill); fill();
+        section.append(details);
+      } else if (item.type === 'tool') section.append(renderToolCall(item, key));
+      else if (item.type === 'system') { const note = document.createElement('div'); note.className = 'step-divider'; note.textContent = item.text; section.append(note); }
+      else if (item.text) section.append(window.renderAgentMarkdown(item.text));
+    });
+    return section;
+  });
+  if (rendered.length > visibleSteps + 1) {
+    const earlier = keptDetails('earlier-steps', `${base}|earlier`);
+    const summary = document.createElement('summary'); summary.textContent = `Show ${rendered.length - visibleSteps} earlier steps`;
+    earlier.append(summary, ...rendered.slice(0, -visibleSteps));
+    body.append(earlier, ...rendered.slice(-visibleSteps));
+  } else body.append(...rendered);
+}
+
+function renderOrderedTranscript(host, task) {
+  let bubble = null, bubbleTurn = '', body, meta, agentItems = null;
+  const flush = () => { if (agentItems) renderAgentTurn(body, agentItems, task, bubbleTurn); agentItems = null; };
+  for (const activity of orderedActivities(task)) {
+    const human = activity.type === 'user' || activity.type === 'wake';
+    if (human || !bubble || bubbleTurn !== activity.turn) {
+      flush();
+      bubble = document.createElement('article'); bubble.className = 'message ' + (human ? activity.type === 'wake' ? 'external' : 'user' : 'agent');
+      meta = document.createElement('div'); meta.className = 'message-meta';
+      const actor = human ? (activity.name || (activity.type === 'wake' ? 'Wake' : 'You')).split('#').pop() : agentOf(task)?.title || task.agentName;
+      const login = !human ? task.agentGitHubUsername : activity.name === currentUser?.name ? currentUser?.githubUsername : '';
+      const author = document.createElement(login ? 'a' : 'span'); author.className = 'message-author'; author.textContent = actor;
+      if (login) {
+        author.href = `https://github.com/${encodeURIComponent(login)}`; author.target = '_blank'; author.rel = 'noopener noreferrer';
+        const avatar = document.createElement('img'); avatar.className = 'avatar'; avatar.alt = ''; avatar.src = `https://github.com/${encodeURIComponent(login)}.png?size=48`; avatar.onerror = () => { avatar.hidden = true; }; meta.append(avatar);
+      }
+      meta.append(author, activity.at ? ` · ${formatTime(activity.at)}` : '');
+      if (activity.queued) { const queued = document.createElement('span'); queued.className = 'message-queued'; queued.append(spinner(), 'Queued'); meta.append(queued); }
+      body = document.createElement('div'); body.className = 'message-body';
+      bubble.append(meta, body); host.append(bubble); bubbleTurn = activity.turn;
+      if (!human) agentItems = [];
+    }
+    if (human) { if (activity.text) body.append(window.renderAgentMarkdown(activity.text)); bubble = null; continue; }
+    if (activity.type === 'result') {
+      if (Number.isSafeInteger(activity.metrics?.durationMs)) meta.append(` · ${Math.round(activity.metrics.durationMs / 1000)}s`);
+      if (activity.text) agentItems.push({type: 'text', text: activity.text});
+      continue;
+    }
+    agentItems.push(activity);
+  }
+  flush();
 }
 
 function renderDetail(task) {
-  clearInterval(idleCountdownTimer);
-  idleCountdownTimer = null;
-  const host = document.getElementById('detail');
-  const existing = host.querySelector('.chat');
-  const currentKey = task.namespace + '/' + task.name;
-  const reused = existing?.dataset.task === currentKey;
-  const diagnosticsOpen = reused && !!existing.querySelector('.task-diagnostics')?.open;
-  const draft = reused ? host.querySelector('#promptInput')?.value || '' : '';
-  const focused = reused && document.activeElement === host.querySelector('#promptInput');
-  const oldHistory = reused ? host.querySelector('.chat-history') : null;
+  const key = `${task.namespace}/${task.name}`, host = document.getElementById('detail');
+  const existing = host.querySelector('.chat'), reuse = existing?.dataset.task === key;
+  const draft = reuse ? existing.querySelector('#promptInput')?.value || '' : '';
+  const oldHistory = reuse ? existing.querySelector('.chat-history') : null;
   const stick = !oldHistory || oldHistory.scrollHeight - oldHistory.clientHeight - oldHistory.scrollTop < 80;
   const scroll = oldHistory?.scrollTop || 0;
-  const chat = document.createElement('div'); chat.className = 'chat'; chat.dataset.task = currentKey;
-  const head = document.createElement('div'); head.className = 'chat-head';
-  const heading = document.createElement('div'); heading.className = 'chat-heading';
-  const title = document.createElement('h2'); title.textContent = task.title || task.name;
-  heading.append(title);
-  const inspect = document.createElement('button'); inspect.type = 'button'; inspect.className = 'btn-control';
-  inspect.textContent = 'Inspect prompt'; inspect.disabled = !task.workerPod || task.phase !== 'Running';
-  inspect.title = !inspect.disabled ? 'Read and copy the latest prompt from this worker' : 'Available while the worker is running';
-  inspect.onclick = () => inspectPrompt(task); heading.append(inspect);
   const agent = agents.find(item => item.name === task.agentName && item.namespace === task.namespace);
-  // Readers without the prompt or suspend verb get no controls for them.
   const canPrompt = !!agent?.canPrompt, canSuspend = !!agent?.canSuspend;
-  const agentSuspended = !!agent?.suspend && !task.suspended;
-  const commitView = compose => {
-    const headKey = JSON.stringify([task.title, task.agentName, task.phase, task.activity, task.suspended,
-      task.completed, task.workerPod, task.workerPodUid, task.disabledMcps, task.mcpProbe,
-      task.externalReferences, task.canDelete, agent]);
-    const composeKey = JSON.stringify([canPrompt, taskBusy(task), task.completed, task.suspended, agentSuspended]);
-    if (reused) {
-      // A live frame must never remove the button between pointer-down and
-      // pointer-up, or replace a textarea while a user is composing a message.
-      if (existing.dataset.headKey !== headKey) existing.querySelector('.chat-head').replaceWith(head);
-      existing.querySelector('.chat-history').replaceWith(history);
-      if (existing.dataset.composeKey !== composeKey) existing.querySelector('.chat-compose').replaceWith(compose);
-      existing.dataset.headKey = headKey; existing.dataset.composeKey = composeKey;
-    } else {
-      chat.dataset.headKey = headKey; chat.dataset.composeKey = composeKey;
-      chat.append(head, history, compose); host.replaceChildren(chat);
+  const view = turnTabs.get(key) || 'chat';
+  const headKey = JSON.stringify([task.title, task.phase, task.suspended, task.completed, task.mcpServers, task.disabledMcps, task.controls, task.externalReferences,task.canDelete, agent, view]);
+  const chat = reuse ? existing : document.createElement('div'); chat.className = 'chat'; chat.dataset.task = key;
+  if (!reuse || chat.dataset.headKey !== headKey) {
+    const head = document.createElement('div'); head.className = 'chat-head';
+    const heading = document.createElement('div'); heading.className = 'chat-heading';
+    const title = document.createElement('h2'); title.textContent = task.title || task.name; heading.append(title);
+    const actions = document.createElement('div'); actions.className = 'chat-head-actions';
+    const states = document.createElement('div'); states.className = 'mcp-states';
+    for (const endpoint of [...(task.mcpServers || []), ...(task.disabledMcps || []).filter(name => !task.mcpServers?.some(e => e.name === name)).map(name => ({name}))]) {
+      const disabled = task.disabledMcps?.includes(endpoint.name);
+      const button = document.createElement('button'); button.type = 'button'; button.textContent = mcpLabel(endpoint.name, endpoint.title);
+      button.className = disabled ? 'disabled-mcp' : endpoint.state || 'idle';
+      button.title = [endpoint.name, endpoint.state || 'disabled', endpoint.detail, endpoint.tools?.join(', '), 'Changes apply to the next turn'].filter(Boolean).join(' · ');
+      button.disabled = !canPrompt || endpoint.name === 'agent_operator';
+      button.onclick = () => toggleMCP(task.namespace, task.name, endpoint.name, !disabled); states.append(button);
     }
-    history.scrollTop = stick ? history.scrollHeight : scroll;
-    if (focused) host.querySelector('#promptInput')?.focus();
-  };
-  const probe = document.createElement('div'); probe.className = 'mcp-probe';
-  const report = task.mcpProbe;
-  const disabledMcps = new Set(task.disabledMcps || []);
-  const probeButton = (label, state, detail = '', canProbe = true) => {
-    const button = document.createElement('button'); button.type = 'button'; button.className = state;
-    button.textContent = label;
-    button.title = detail ? `${label}: ${detail}` : label;
-    if (canProbe) {
-      button.title += ' · Click to check MCPs again';
-      button.onclick = () => requestMCPProbe(task.namespace, task.name);
-    } else button.disabled = true;
-    button.setAttribute('aria-label', button.title);
-    probe.append(button);
-  };
-  // Endpoint buttons show only the name; state and check time are in the
-  // tooltip. Clicking toggles the endpoint in Task.spec.disabledMCPs.
-  const endpointButton = (endpoint, checked, stale) => {
-    const disabled = disabledMcps.has(endpoint.name);
-    const button = document.createElement('button'); button.type = 'button';
-    button.className = [disabled ? 'disabled-mcp' : endpoint.state || 'idle', stale && 'stale'].filter(Boolean).join(' ');
-    button.textContent = mcpLabel(endpoint.name, endpoint.serverTitle);
-    // Tooltip lines: status, the server's instructions, its tools, the action.
-    const status = [disabled ? 'disabled for this Task' : endpoint.state || 'not checked', endpoint.detail,
-      checked && `checked ${checked}`, stale].filter(Boolean).join(' · ');
-    let action = disabled ? 'Click to enable' : 'Click to disable';
-    if (endpoint.name === 'agent_operator') {
-      action = 'Required by the worker';
-      button.disabled = true;
-    } else if (!canPrompt) {
-      action = 'Changing MCPs requires the prompt permission';
-      button.disabled = true;
-    } else button.onclick = () => toggleMCP(task.namespace, task.name, endpoint.name, !disabled);
-    button.title = [`${mcpLabel(endpoint.name, endpoint.serverTitle)} (${endpoint.name}): ${status}`,
-      endpoint.instructions, endpoint.tools?.length && `Tools: ${endpoint.tools.join(', ')}`, action]
-      .filter(Boolean).join('\n\n');
-    button.setAttribute('aria-pressed', String(!disabled));
-    button.setAttribute('aria-label', button.title);
-    probe.append(button);
-  };
-  const lastChecked = report?.checkedAt || (report?.state === 'complete' ? report.updatedAt : '');
-  const checkedAt = lastChecked ? formatTime(lastChecked) : '';
-  const running = task.workerPod && task.phase === 'Running';
-  const reported = report?.endpoints || [];
-  // Only a completed check of the current worker is fresh. A pending check,
-  // a failed one, another Pod's result or a stopped worker shows the last
-  // result washed out.
-  const fresh = running && report?.state === 'complete' && report.podUid === task.workerPodUid;
-  const checking = running && (!report || report.podUid !== task.workerPodUid || report.state === 'pending');
-  const note = checking ? 'checking again' : running && report?.state === 'failed' ? 'last check failed' : !running ? 'worker stopped' : '';
-  if (!reported.length && !disabledMcps.size) {
-    if (!running) probeButton('MCPs · worker stopped', 'idle', '', false);
-    else if (checking) probeButton('MCPs · checking', 'pending');
-    else if (report?.state === 'failed') probeButton('MCPs · check failed', 'failed');
-    else probeButton('MCPs · none configured', 'idle');
-  } else {
-    for (const endpoint of reported) endpointButton(endpoint, checkedAt, !fresh && note);
-    for (const name of disabledMcps) {
-      if (!reported.some(endpoint => endpoint.name === name)) endpointButton({name}, '', !fresh && note);
+    actions.append(states);
+    // Controls the objective may refer to; the worker reads them through get_task.
+    const controls = document.createElement('div'); controls.className = 'task-controls';
+    const controlsLabel = document.createElement('span'); controlsLabel.textContent = 'Controls'; controls.append(controlsLabel);
+    for (const name of [...new Set(['test', 'build', 'deploy', ...(task.controls || [])])]) {
+      const on = (task.controls || []).includes(name);
+      const button = document.createElement('button'); button.type = 'button'; button.className = on ? 'control-on' : 'control-off';
+      button.textContent = name[0].toUpperCase() + name.slice(1);
+      button.title = `${name} is ${on ? 'on' : 'off'} · the worker sees changes on its next get_task call`;
+      button.disabled = !canPrompt || task.completed;
+      button.onclick = () => taskAction(task.namespace, task.name, 'controls', {name, enabled: !on});
+      controls.append(button);
     }
-  }
-  if (task.externalReferences?.length) {
-    const references = document.createElement('div'); references.className = 'task-references';
-    for (const reference of task.externalReferences) {
-      const label = reference.repositoryOwner && reference.repositoryName
-        ? `${reference.source} · ${reference.repositoryOwner}/${reference.repositoryName} · ${reference.kind} #${reference.id}`
-        : `${reference.source} · ${reference.kind} ${reference.id}`;
-      let target = null;
-      if (['github', 'gitea'].includes(reference.source) && reference.serverURL && reference.repositoryOwner && reference.repositoryName && reference.id) {
-        try {
-          const server = new URL(reference.serverURL);
-          if (server.protocol === 'https:' && !server.username && !server.password) {
-            const part = reference.kind === 'issue' ? 'issues' : reference.kind === 'pull_request'
-              ? reference.source === 'github' ? 'pull' : 'pulls' : null;
-            if (part) target = new URL(`${encodeURIComponent(reference.repositoryOwner)}/${encodeURIComponent(reference.repositoryName)}/${part}/${encodeURIComponent(reference.id)}`, server.href.replace(/\/?$/, '/'));
-          }
-        } catch {}
-      }
-      const item = document.createElement(target ? 'a' : 'span'); item.textContent = label;
-      if (target) { item.href = target.href; item.target = '_blank'; item.rel = 'noopener noreferrer'; }
-      references.append(item);
-    }
-    heading.append(references);
-  }
-  heading.append(taskDiagnostics(task, diagnosticsOpen));
-  if (agent) {
-    const integrations = document.createElement('details'); integrations.className = 'webhook-details';
-    integrations.open = reused && !!existing.querySelector('.webhook-details')?.open;
-    const summary = document.createElement('summary'); summary.textContent = 'Gitea webhook setup';
-    integrations.append(summary, giteaWebhookSetup(agent)); heading.append(integrations);
-  }
-  const control = (label, title, action) => {
-    const button = document.createElement('button'); button.type = 'button'; button.className = 'btn-control';
-    button.textContent = label; button.title = title;
-    button.onclick = async () => {
-      button.disabled = true; button.prepend(spinner());
-      try { await taskAction(task.namespace, task.name, action.path, action.body); }
-      finally { button.disabled = false; button.querySelector('.spinner')?.remove(); }
+    actions.append(controls);
+    const control = (label, action, payload) => {
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'btn-control'; button.textContent = label;
+      button.onclick = async () => { button.disabled = true; try { await taskAction(task.namespace, task.name, action, payload); } finally { button.disabled = false; } };
+      actions.append(button);
     };
-    return button;
-  };
-  const controls = [];
-  if (canPrompt && task.phase === 'Running' && task.activity === 'working' && !task.suspended) {
-    controls.push(control('Stop', 'Stop this turn and its worker; workspace and session are kept for follow-ups', {path: 'stop'}));
-  }
-  if (canSuspend && !task.completed) {
-    controls.push(task.suspended
-      ? control('Resume', 'Allow the worker to start again with the same workspace and session', {path: 'suspend', body: {suspend: false}})
-      : control('Suspend', task.workerPod && task.phase === 'Running'
-        ? 'Stop the worker and keep it from restarting; workspace, session and queued messages are kept'
-        : 'Keep new messages and events from starting a worker; workspace, session and queued messages are kept',
-        {path: 'suspend', body: {suspend: true}}));
-  }
-  const remove = document.createElement('button'); remove.className = 'btn-danger'; remove.textContent = 'Delete';
-  remove.onclick = () => deleteTask(task.namespace, task.name);
-  const headActions = document.createElement('div'); headActions.className = 'chat-head-actions'; headActions.append(probe, ...controls, ...(task.canDelete ? [remove] : []));
-  head.append(heading, headActions);
-  const history = document.createElement('div'); history.className = 'chat-history'; history.id = 'timeline';
-  const busy = taskBusy(task);
-  const saved = task.turnProgress;
-  const memory = turnTexts.get(currentKey);
-  const live = memory?.turn === task.turnId ? memory : saved?.id === task.turnId ? saved : null;
-  const messages = [{id: 'objective', role: task.objectiveSource === 'webhook' ? 'external' : 'user',
-    source: task.objectiveSource || 'web', actor: 'Objective', content: task.objective, createdAt: task.createdAt}, ...(task.conversation || [])];
-  if (task.summary && !task.conversation?.some(message => message.role === 'agent' && message.content === task.summary)) {
-    messages.push({id: 'summary', role: 'agent', actor: task.agentName, content: task.summary, createdAt: task.summaryAt});
-  }
-  if (busy !== 'Working' && live && !messages.some(message => message.id === (live.id || live.turn))) {
-    messages.push({id: live.id || live.turn, role: 'agent', partial: true, content: live.content || '', backend: live.backend, model: live.model, createdAt: task.turnStartedAt});
-  }
-  for (const message of messages) {
-    if (busy === 'Working' && message.partial && message.id === task.turnId) continue;
-    if (message.role === 'system') {
-      const activity = document.createElement('div'); activity.className = 'message system';
-      const time = message.createdAt ? formatTime(message.createdAt) : '';
-      activity.textContent = message.content + (time ? ' · ' + time : '');
-      history.append(activity); continue;
-    }
-    const bubble = document.createElement('article'); bubble.className = 'message ' + (['user', 'agent', 'external'].includes(message.role) ? message.role : 'external');
-    const meta = document.createElement('div'); meta.className = 'message-meta';
-    const time = message.createdAt ? formatTime(message.createdAt) : '';
-    const isSelf = message.role === 'user' && currentUser && message.actor === currentUser.subject;
-    const actor = message.role === 'agent' ? task.agentName : message.role === 'external' ? (message.actor || 'External')
-      : message.actor === 'Objective' ? 'Objective' : isSelf ? currentUser.name
-      : (message.actor || 'You').split('#').pop().slice(0, 80);
-    const login = message.role === 'agent' ? task.agentGitHubUsername
-      : isSelf ? currentUser.githubUsername
-      : message.role === 'external' && message.source === 'webhook/github' && message.actor !== 'Webhook' && /^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])?$/i.test(message.actor || '') ? message.actor : '';
-    if (login) {
-      const avatar = document.createElement('img'); avatar.className = 'avatar'; avatar.alt = ''; avatar.loading = 'lazy';
-      avatar.src = 'https://github.com/' + encodeURIComponent(login) + '.png?size=48';
-      avatar.onerror = () => { avatar.hidden = true; };
-      meta.append(avatar);
-    }
-    const author = document.createElement(login ? 'a' : 'span'); author.className = 'message-author'; author.textContent = actor;
-    if (login) { author.href = 'https://github.com/' + encodeURIComponent(login); author.target = '_blank'; author.rel = 'noopener noreferrer'; }
-    const webhookSource = message.source?.startsWith('webhook/') ? message.source.slice('webhook/'.length) : '';
-    const webhookName = {github: 'GitHub', gitea: 'Gitea', slack: 'Slack', alertmanager: 'Alertmanager'}[webhookSource];
-    // Agent replies always come from the worker; user messages name their channel.
-    let sourceLabel = !message.source || message.role === 'agent' ? ''
-      : message.role === 'user' ? ' via ' + (message.source === 'web' ? 'dashboard' : message.source) : ' · ' + message.source;
-    if (message.role === 'external' && message.id !== 'objective') {
-      if (webhookSource) sourceLabel = ` via ${webhookName || webhookSource} webhook notification`;
-      else if (message.source === 'imap' || message.source === 'mail' || message.source?.startsWith('mail/')) {
-        sourceLabel = ' via mail notification';
-      } else if (message.source === 'wake') sourceLabel = ' via wake request';
-    }
-    const modelLabel = message.role === 'agent' && message.backend
-      ? ' · ' + backendLabel(message.backend)
-        + ' · ' + (message.model || 'CLI default') : '';
-    const metrics = message.role === 'agent' ? message.metrics : null;
-    const count = value => Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString() : null;
-    const usage = [];
-    if (Number.isSafeInteger(metrics?.durationMs) && metrics.durationMs >= 0) {
-      const seconds = Math.round(metrics.durationMs / 1000);
-      const minutes = Math.floor(seconds / 60);
-      usage.push(minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`);
-    }
-    for (const [key, label] of [['inputTokens', 'in'], ['outputTokens', 'out'],
-      ['cacheReadTokens', 'cache read'], ['cacheWriteTokens', 'cache write']]) {
-      const value = count(metrics?.[key]);
-      if (value !== null) usage.push(`${value} ${label}`);
-    }
-    const context = contextSizeLabel(metrics);
-    if (context) usage.push(context);
-    meta.append(author);
-    let sourceNode = document.createTextNode(sourceLabel);
-    if (message.role === 'external' && message.url && sourceLabel) {
+    if (canPrompt && ['Pending', 'Running'].includes(task.phase)) control('Stop', 'stop');
+    if (canSuspend && !task.completed) control(task.suspended ? 'Resume' : 'Suspend', 'suspend', {suspend: !task.suspended});
+    if (task.canDelete) { const remove = document.createElement('button'); remove.className = 'btn-danger'; remove.textContent = 'Delete'; remove.onclick = () => deleteTask(task.namespace, task.name); actions.append(remove); }
+    const tabs = document.createElement('div'); tabs.className = 'chat-tabs'; tabs.setAttribute('role', 'tablist');
+    for (const tab of ['chat', 'build', 'context']) { const button = document.createElement('button'); button.type = 'button'; button.setAttribute('role', 'tab'); button.setAttribute('aria-selected', String(view === tab)); button.textContent = tab[0].toUpperCase() + tab.slice(1); button.onclick = () => { turnTabs.set(key, tab); renderDetail(task); }; tabs.append(button); }
+    const references = document.createElement('div'); references.className = 'task-references';
+    for (const ref of task.externalReferences || []) {
+      const repository = ref.kind === 'repository';
+      const serverURL = ref.serverURL || (ref.source === 'github' ? 'https://github.com' : '');
+      if (!['github','gitea'].includes(ref.source) || !serverURL || !ref.repositoryOwner || !ref.repositoryName || (!repository && !ref.id)) continue;
+      const part = repository ? '' : ref.kind === 'issue' ? 'issues' : ref.kind === 'pull_request' ? ref.source === 'github' ? 'pull' : 'pulls' : null;
+      if (part === null) continue;
       try {
-        const target = new URL(message.url);
-        if (['https:', 'http:'].includes(target.protocol) && !target.username && !target.password) {
-          const sourceLink = document.createElement('a'); sourceLink.className = 'message-source-link'; sourceLink.href = target.href;
-          sourceLink.target = '_blank'; sourceLink.rel = 'noopener noreferrer'; sourceLink.textContent = sourceLabel;
-          sourceNode = sourceLink;
-        }
+        const path = [ref.repositoryOwner, ref.repositoryName, ...(repository ? [] : [part, ref.id])].map(encodeURIComponent).join('/');
+        const target = new URL(`${serverURL.replace(/\/$/,'')}/${path}`);
+        if (target.protocol !== 'https:' || target.username || target.password) continue;
+        const link = document.createElement('a'); link.href = target.href; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = `${ref.repositoryOwner}/${ref.repositoryName}${repository ? '' : ` #${ref.id}`}`; references.append(link);
       } catch {}
     }
-    meta.append(sourceNode, document.createTextNode(modelLabel
-      + (usage.length ? ' · ' + usage.join(' · ') : '') + (time ? ' · ' + time : '')));
-    const body = document.createElement('div'); body.className = 'message-body';
-    body.append(window.renderAgentMarkdown(message.content));
-    if (message.id === saved?.id) appendTurnTranscript(body, saved, existing, false);
-    if (message.partial) meta.append(document.createTextNode(' · interrupted'));
-    if (message.deliveryState === 'queued') {
-      const queued = document.createElement('span'); queued.className = 'message-queued';
-      queued.setAttribute('role', 'status'); queued.append(spinner(), 'Queued'); meta.append(queued);
+    if (references.childElementCount) heading.append(references);
+    heading.append(tabs); head.append(heading, actions);
+    if (reuse) chat.querySelector('.chat-head').replaceWith(head); else chat.append(head);
+    chat.dataset.headKey = headKey;
+  }
+  const stats = renderTurnStats(task);
+  if (reuse) chat.querySelector('.turn-stats')?.remove();
+  chat.querySelector('.chat-head').after(stats);
+  const history = document.createElement('div'); history.className = 'chat-history'; history.id = 'timeline';
+  const saved = taskHistories.get(key);
+  if (view === 'context') {
+    renderContext(history, task);
+  } else if (view === 'build') {
+    const result = buildView(task);
+    const state = document.createElement('p'); state.className = 'build-state'; state.textContent = result.state;
+    history.append(state);
+    if (result?.error) { const error = document.createElement('p'); error.className = 'build-error'; error.textContent = result.error; history.append(error); }
+    for (const image of result?.images || []) { const name = document.createElement('code'); name.textContent = image.tag || image.name; history.append(name); }
+    const log = document.createElement('pre'); log.className = 'build-log';
+    window.renderAgentBuildLog(log, result.text);
+    history.append(log);
+    if (saved?.chatError) { const error = document.createElement('p'); error.textContent = saved.chatError; history.append(error); }
+  } else {
+    renderOrderedTranscript(history, task);
+    const line = document.createElement('div'); line.className = 'message system';
+    const busy = taskBusy(task);
+    line.textContent = busy ? `${task.phase === 'Running' ? 'Pod started · ' : ''}${busy}${task.workerPod ? ` · ${task.workerPod}` : ''}` : task.completed ? 'Completed' : task.suspended ? 'Suspended' : 'Awaiting input';
+    if (currentTurn(task)?.runtimeStartedAt) line.title = `Runtime started ${formatTime(currentTurn(task).runtimeStartedAt)}`;
+    if (task.pending || task.wakes) line.append(` · ${task.pending || 0} queued prompts · ${task.wakes || 0} changed sources`);
+    if (busy) line.prepend(spinner(task.turnStartedAt)); history.append(line);
+    if (saved?.chatError) { const error = document.createElement('div'); error.className = 'message system'; error.textContent = saved.chatError; history.append(error); }
+    if (saved?.chat?.limited) { const note = document.createElement('div'); note.className = 'message system'; note.textContent = 'Showing the latest 1,000 log entries'; history.prepend(note); }
+  }
+  if (reuse) chat.querySelector('.chat-history').replaceWith(history); else chat.append(history);
+  const composeKey = JSON.stringify([canPrompt, task.completed, task.suspended, agent?.suspend, task.model, agent?.model]);
+  if (!reuse || chat.dataset.composeKey !== composeKey) {
+    const compose = document.createElement('div'); compose.className = 'chat-compose';
+    if (!canPrompt) compose.textContent = 'Read-only: prompting requires the prompt permission on this Agent.';
+    else {
+      const input = document.createElement('textarea'); input.id = 'promptInput'; input.maxLength = 16384; input.value = draft; input.placeholder = 'Send a message';
+      input.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); void sendPrompt(task.namespace, task.name); } };
+      const actions = document.createElement('div'); actions.className = 'compose-actions';
+      const hint = document.createElement('span'); hint.className = 'compose-hint'; hint.textContent = task.suspended || agent?.suspend ? 'Messages wait until resumed' : task.completed ? 'Sending a message reopens this task' : 'Enter to send · Shift+Enter for a new line';
+      const send = document.createElement('button'); send.className = 'btn-send'; send.textContent = 'Send'; send.onclick = () => sendPrompt(task.namespace, task.name);
+      // The next turn uses the chosen model; the current turn keeps its own.
+      const current = task.model || agent?.model;
+      const group = document.createElement('span'); group.className = 'compose-model-group';
+      const model = document.createElement('select'); model.id = 'composeModel'; model.setAttribute('aria-label', 'Model for the next turn');
+      const options = document.createElement('span'); options.id = 'composeModelOptions'; options.className = 'compose-model-group';
+      model.disabled = true; model.append(new Option(modelLabel(current) || 'Model', current ? JSON.stringify({provider: current.provider, name: current.name}) : ''));
+      if (agent) modelCatalog(agent).then(catalog => {
+        if (!model.isConnected) return;
+        fillModelSelect(model, catalog, current, false); model.disabled = false;
+        // Keep the current options while the provider stays the same.
+        model.onchange = () => { const chosen = selectedModel(model); renderModelOptions(options, catalog, chosen?.provider === current?.provider ? {...current, ...chosen} : chosen); };
+        renderModelOptions(options, catalog, current);
+      }).catch(error => { model.title = error.message; });
+      group.append(model, options);
+      actions.append(group, hint, send); compose.append(input, actions);
     }
-    bubble.append(meta, body); history.append(bubble);
+    if (reuse) chat.querySelector('.chat-compose').replaceWith(compose); else chat.append(compose);
+    chat.dataset.composeKey = composeKey;
   }
-  if (busy === 'Working') {
-    const bubble = document.createElement('article'); bubble.className = 'message agent';
-    const meta = document.createElement('div'); meta.className = 'message-meta';
-    const author = document.createElement('span'); author.className = 'message-author'; author.textContent = task.agentName;
-    const body = document.createElement('div'); body.className = 'message-body';
-    appendTurnTranscript(body, live, existing);
-    const context = contextSizeLabel({...live, promptBytes: live?.promptBytes ?? task.turnPromptBytes}) || 'Context: awaiting usage';
-    const liveModel = live?.backend ? ' · ' + backendLabel(live.backend) + (live.model ? ' · ' + live.model : '') : '';
-    const working = document.createElement('div'); working.className = 'working-status';
-    working.setAttribute('role', 'status');
-    const elapsed = document.createElement('span');
-    const updateWorking = () => {
-      const start = Date.parse(task.turnStartedAt || '');
-      const seconds = Number.isFinite(start) ? Math.max(0, Math.floor((Date.now() - start) / 1000)) : null;
-      elapsed.textContent = (seconds === null ? 'Working' : `Working · ${Math.floor(seconds / 60)} min ${seconds % 60}s`)
-        + (context ? ` · ${context}` : '');
-    };
-    updateWorking(); idleCountdownTimer = setInterval(updateWorking, 1000);
-    working.append(spinner(task.turnStartedAt), elapsed); body.append(working);
-    meta.append(author, document.createTextNode(' · working' + liveModel)); bubble.append(meta, body); history.append(bubble);
-  } else if (busy) {
-    // The operator's own lifecycle line (such as "Starting worker <Pod>") gets
-    // the spinner; a separate line appears only when none ends the timeline.
-    let line = history.lastElementChild;
-    if (!line?.classList.contains('system')) {
-      line = document.createElement('div'); line.className = 'message system';
-      line.append(`${busy}…`); history.append(line);
-    }
-    line.setAttribute('role', 'status'); line.prepend(spinner());
-  } else if (idleCountdownText(task)) {
-    // The idle shutdown countdown follows the last reply as a system line.
-    const idle = document.createElement('div'); idle.className = 'message system';
-    const updateIdle = () => { idle.textContent = idleCountdownText(task); };
-    updateIdle(); history.append(idle);
-    const deadline = new Date(Date.parse(task.lastResultAt) + task.idleSeconds * 1000);
-    if (Number.isFinite(deadline.getTime())) {
-      idle.title = `Expected worker idle shutdown around ${formatTime(deadline)}; queued work may change this.`;
-      idleCountdownTimer = setInterval(updateIdle, 1000);
-    }
-  }
-  if (!canPrompt) {
-    const readOnly = document.createElement('div'); readOnly.className = 'chat-compose read-only';
-    readOnly.textContent = 'Read-only: prompting requires the prompt permission on this Agent.';
-    commitView(readOnly);
-    return;
-  }
-  const compose = document.createElement('div'); compose.className = 'chat-compose';
-  const input = document.createElement('textarea'); input.id = 'promptInput'; input.placeholder = wakePrompt;
-  input.value = draft; input.disabled = task.completed;
-  input.onkeydown = event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendPrompt(task.namespace, task.name, busy === 'Working'); } };
-  const actions = document.createElement('div'); actions.className = 'compose-actions';
-  const hint = document.createElement('span'); hint.className = 'compose-hint'; hint.textContent = task.suspended ? 'Messages stay queued until you Resume' : agentSuspended ? 'Messages stay queued until the Agent is resumed' : busy === 'Working' ? 'Enter interrupts and sends · Queue for later waits' : 'Enter to send · Shift+Enter for a new line';
-  const send = document.createElement('button'); send.className = 'btn-send'; send.textContent = busy === 'Working' ? 'Interrupt and send' : task.suspended || agentSuspended ? 'Queue message' : 'Send'; send.disabled = input.disabled;
-  send.onclick = () => sendPrompt(task.namespace, task.name, busy === 'Working');
-  actions.append(hint, send);
-  if (busy === 'Working') {
-    const interrupt = document.createElement('button'); interrupt.className = 'btn-interrupt';
-    interrupt.textContent = 'Queue for later'; interrupt.title = 'Wait until the current turn finishes';
-    interrupt.onclick = () => sendPrompt(task.namespace, task.name, false); actions.append(interrupt);
-  }
-  compose.append(input, actions);
-  commitView(compose);
+  if (!reuse) host.replaceChildren(chat);
+  history.scrollTop = stick ? history.scrollHeight : scroll;
 }
 
 async function createTask() {
   const sel = document.getElementById('activeAgentSelect').value;
   const obj = document.getElementById('objective').value.trim();
-  if (!sel || !taskGoal(obj)) return alert('Describe the goal and expected result before starting.');
+  if (!sel || !obj) return alert('Describe the goal and expected result before starting.');
   const [agentName, agentNamespace] = sel.split('|');
-  const modelName = document.getElementById('modelSelect').value.trim();
+  const agent = agents.find(item => item.name === agentName && item.namespace === agentNamespace);
+  const model = readModel(document.getElementById('modelSelect'), document.getElementById('modelOptionRow'), agent?.model);
   const res = await apiFetch('/api/tasks', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({agentName, agentNamespace, objective: obj, modelName})});
+    body: JSON.stringify({agentName, agentNamespace, objective: obj, ...(model ? {model} : {}),
+      controls: [...document.querySelectorAll('#newTaskControls input:checked')].map(input => input.value)})});
   if (!res.ok) return alert(await apiError(res));
   document.getElementById('objective').value = '';
   chosenDraft = ''; document.getElementById('draftNote').textContent = ''; renderDrafts();
@@ -1572,9 +1751,14 @@ async function createTask() {
   select(t.namespace, t.name);
 }
 
-async function sendPrompt(ns, name, interrupt = false) {
+async function sendPrompt(ns, name) {
   const input = document.getElementById('promptInput');
   const body = input.value.trim() || wakePrompt;
+  const task = tasks.find(item => item.name === name && item.namespace === ns);
+  const agent = agents.find(item => item.name === task?.agentName && item.namespace === ns);
+  const current = task?.model || agent?.model;
+  const chosen = readModel(document.getElementById('composeModel'), document.getElementById('composeModelOptions'), current);
+  const model = chosen && !sameModel(chosen, current) ? chosen : null;
   const send = document.querySelector('.btn-send');
   const buttons = document.querySelectorAll('.compose-actions button');
   buttons.forEach(button => { button.disabled = true; });
@@ -1583,7 +1767,7 @@ async function sendPrompt(ns, name, interrupt = false) {
   let res;
   try {
     res = await apiFetch('/api/tasks/'+ns+'/'+name+'/prompts', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body: JSON.stringify({body, interrupt})});
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({body, ...(model ? {model} : {})})});
   } catch (error) { return alert(error.message); }
   finally {
     input.disabled = false;
@@ -1591,8 +1775,6 @@ async function sendPrompt(ns, name, interrupt = false) {
     if (send) { send.disabled = false; send.querySelector('.spinner')?.remove(); }
   }
   if (!res.ok) return alert(await apiError(res));
-  const result = await res.json();
-  if (result.interruptError) alert(result.interruptError);
   if (input.value.trim() === body) input.value = '';
   await load('tasks');
 }
@@ -1614,19 +1796,6 @@ function mcpLabel(name, serverTitle) {
   if (words.length > 1 && words[0].toLowerCase() === words[1].toLowerCase()) words.shift();
   return words.map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
 }
-
-function contextSizeLabel(metrics) {
-  if (Number.isSafeInteger(metrics?.contextTokens) && metrics.contextTokens >= 0) {
-    return `Context: ${metrics.contextTokens.toLocaleString()} tokens`;
-  }
-  const bytes = metrics?.promptBytes;
-  if (!Number.isSafeInteger(bytes) || bytes < 0) return '';
-  if (bytes < 1024) return `Prompt: ${bytes.toLocaleString()} B`;
-  const unit = bytes < 1024 * 1024 ? 'KiB' : 'MiB';
-  const size = bytes / (unit === 'KiB' ? 1024 : 1024 * 1024);
-  return `Prompt: ${size.toLocaleString(undefined, {maximumFractionDigits: 1})} ${unit}`;
-}
-
 
 async function toggleMCP(ns, name, mcp, disabled) {
   await taskAction(ns, name, 'mcps', {name: mcp, disabled});

@@ -1,218 +1,290 @@
-# Codemowers Agent
+# Agent
 
-Always thought that having an agent run commands on your personal laptop was nuts?
-Give it a workspace in Kubernetes.
+A Kubernetes-native GitOps agent harness. Agents define credential and permission
+domains; Tasks retain a workspace and run one Pod per model turn. A native Go loop
+uses the Anthropic Messages API with Claude or a compatible server such as llama.cpp.
+It uses local file/shell tools and RBAC-advertised MCP servers. There are no coding
+CLI wrappers or message broker.
 
-`codemowers/agent` runs Claude Code, Codex or OpenCode in Kubernetes worker Pods. Each
-Task gets a persistent workspace for its Git checkout, build artifacts and CLI
-session. Tasks keep working while your laptop is closed: forge events, mail and
-alerts wake them, and you or a colleague can pick up the conversation from any
-browser.
+The model calls `builder__skaffold_run` to build and deploy. The worker sends its
+checkout to the harness build service, which runs Skaffold with cluster Kaniko
+in a shared builds namespace, pushes to Registryless as the Agent's
+ServiceAccount and deploys while impersonating it. The model writes artifacts
+and manifests only. Failed infrastructure stops the turn instead of inviting
+another builder, registry or privilege workaround.
 
-[![Watch the demo on YouTube](https://img.youtube.com/vi/MhEL9cvLxQE/hqdefault.jpg)](https://www.youtube.com/watch?v=MhEL9cvLxQE)
+The operator serves a public-client OIDC dashboard, Task API, execution-bound Agent
+MCP and authenticated internal event intake. Webhooks, mail, feeds and scheduled
+wake requests record changed source keys; workers read the activity at its source.
+Chat and build logs go to Loki. Any operator replica can authorize and proxy the
+active worker's SSE stream. Chat interleaves text, thinking and tool calls in their
+original order; a separate Build tab displays build output.
 
-Workers are confined by the cluster, hold only the credentials their Agent
-names, accept only authenticated events and push changes for human review. The
-[security model](docs/security-model.md) covers who may change what, current
-limits and an example of separating Agents by trust level.
+See [AGENTS.md](AGENTS.md) for the implementation contract and
+[the security model](docs/security-model.md) for boundaries and limitations.
 
-To try it without your own cluster, [get a sandbox at
-trial.codemowers.cloud](https://trial.codemowers.cloud).
+## Requirements
 
-## Features
+- Kubernetes 1.36+, OCI image volumes and user namespace support,
+  or a supported Kata runtime enforced by platform admission.
+- Existing harness, Agent and workload namespaces with approved storage,
+  registry push/pull access, quotas, confinement and workload admission.
+- The cluster's OIDCClient integration and an existing Loki query endpoint.
+- Skaffold 2.25.0 and Helm. This checkout's cluster Kaniko build uses
+  `zot-registry-cluster-push-kaniko` in the harness namespace.
+- Registryless accepting ServiceAccount tokens for application images
+  (`builder.registryHost`), and `builder.agentNamespaces` listing the namespaces
+  of Agent ServiceAccounts.
 
-- **Claude, Codex or OpenCode.** Each Agent picks a CLI and provider
-  credential; OpenCode reaches an OpenAI-compatible server such as llama.cpp
-  for local models. A Task can switch to another model from that provider and
-  keep its workspace.
-- **Persistent Tasks.** Follow progress and queue prompts in the browser. The
-  worker stays up for the Agent's idle timeout after each reply. Suspend stops
-  it and keeps the workspace, session and queued messages; Stop interrupts the
-  current turn only. Suspending the Agent from the navbar stops all its Tasks.
-  RBAC can let observers read conversations without prompting.
-- **GitHub and Gitea.** Signed webhooks route issue and pull-request events to
-  the Task that claims the issue URL. A TaskPolicy creates a Task when an issue
-  is assigned to the Agent's forge account. Closing the issue completes the
-  Task and stops its worker.
-- **Other events.** Alertmanager, Slack and other senders post to authenticated
-  receivers, and CEL turns each payload into a resource URI that selects the
-  Task. Unmatched events go to a fallback Task.
-- **One wake per activity.** The first event on a key wakes its Task. For the
-  next three minutes by default, the same activity arriving another way, such
-  as GitHub's mail after its webhook, is only recorded, and further events get
-  one trailing wake. Set `coalesceSeconds` on an Agent, TaskPolicy or Task, up
-  to a day for a busy issue reviewed daily.
-- **Mail.** A Mailbox Pod holds one account's IMAP and SMTP credentials. Mail
-  can wake Tasks, and workers send and read mail through its MCP server.
-- **Remote devices.** Machines running `device-agent` connect over WebSocket;
-  workers run commands and edit files on them through the Devices MCP server.
-- **MCP status.** The Task header shows each MCP server's status, instructions
-  and tools, and can disable one for that Task.
+Namespace administrators provision Agents, credential Secrets, ServiceAccounts
+and grants. The operator creates turn Pods/PVCs and owns Task status. Developer
+workload grants belong in project namespaces, not the shared `agents` namespace
+that holds worker credentials. See [examples/rbac.yaml](examples/rbac.yaml) and
+[project grants](examples/project-developers.yaml).
 
-## Compared with OpenClaw, Hermes and Google AX
+Discover target identity, readiness, admission, schemas and exact access through
+Codemowers/Driftmower before applying examples. Examples do not establish that
+an API or hostname convention exists on another cluster. The chart does not
+create namespaces or install platform operators.
 
-[OpenClaw](https://github.com/openclaw/openclaw) is a personal assistant across
-messaging channels and devices, and
-[Hermes](https://github.com/NousResearch/hermes-agent) focuses on memory,
-learned skills and personal automation. `codemowers/agent` is instead built
-for a fleet of coding agents on one cluster. Agents, Tasks, receivers and
-policies are custom resources, so the whole fleet can be declared in Git.
-Webhooks, mail and alerts wake the Task that owns an issue, thread or alert,
-and work goes from that issue to tested code, a pull request and a deployment,
-with humans merging. An idle Task holds no Pod, only a resource, a PVC and a
-queue, so one cluster can carry hundreds of Agents and thousands of Tasks fed
-by one forge webhook per organization.
+## Configure an Agent
 
-[Google AX](https://github.com/google/ax) runs on [Agent
-Substrate](https://github.com/agent-substrate/substrate/blob/main/docs/architecture.md),
-with PostgreSQL, its own sandbox scheduler and memory and filesystem
-checkpoints on gVisor or Kata. A coding Task's state is its checkout,
-uncommitted changes, artifacts and CLI session, so `codemowers/agent` keeps it
-on a PVC and runs workers as ordinary Pods confined by your cluster: Resume
-starts a new Pod on the same files, with no extra database or scheduler.
+An Agent names one same-namespace credential Secret. Every key reaches only its
+worker container. The default model key is `AGENT_MODEL_API_KEY`; forge keys are
+`GH_TOKEN`, `GH_ENTERPRISE_TOKEN` or `GITEA_TOKEN`. A provider/model can select a
+different key of the same Secret with `credentialKeyRef`. Missing required model
+or forge keys prevent the Pod from starting. Keep credentials out of Git.
 
-## Install
+```yaml
+apiVersion: codemowers.ai/v1alpha1
+kind: Agent
+metadata:
+  name: developer
+  namespace: agents
+spec:
+  credentialSecretRef:
+    name: developer-credentials
+  modelProviders:
+    - name: anthropic
+      # baseURL defaults to https://api.anthropic.com
+  model:
+    provider: anthropic
+    name: claude-sonnet-4-6
+  access:
+    users: [your-oidc-subject]
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 2Gi}
+  template:
+    spec:
+      serviceAccountName: agent-worker-developer
+      containers:
+        - name: worker
+          env:
+            - name: SKAFFOLD_NAMESPACE
+              value: demo
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: your-approved-class
+        resources:
+          requests:
+            storage: 20Gi
+```
 
-Requirements:
+Each `modelProviders` entry is one Messages API server. Set its `baseURL` to a
+compatible server root, such as
+`http://litellm.llm.svc.cluster.local:4000`, without `/v1` or
+`/v1/messages`, and put its API key in the Secret. `model` is the default for
+Tasks. The dashboard lists every provider's `/v1/models`; a Task, or a chat
+message, can pick any listed model, but never a server the Agent does not declare.
+The example Agents route local models through LiteLLM; backend template and context
+discovery is not performed. Configure `contextTokens` explicitly when needed.
 
-- Kubernetes 1.36 or later, with a container runtime that supports image
-  volumes and Pod user namespaces.
-- The RabbitMQ Cluster and Messaging Topology operators, and Passmower or
-  another provider of the `OIDCClient` resource.
-- An Ingress controller, DNS and TLS for the dashboard and webhook hosts.
-- Admission policies that confine worker Pods, as described in the [security
-  model](docs/security-model.md#admission-policies).
+Agent instructions join the system prompt. A model selection's `contextTokens`
+sets the context size that triggers session compaction; it defaults to 200000
+for the Claude API and 64000 for other servers. Task model/resource
+overrides apply to the next turn. The worker has the Agent ServiceAccount token;
+its RBAC decides what the model's shell can do, what the build service deploys
+and where Registryless accepts its images.
 
-The chart ships the `codemowers.ai` CRDs in [chart/crds/](chart/crds/). Helm
-installs them with the first release but never upgrades or deletes them, so
-apply them from the release tag before each upgrade:
+[MCP registrations](examples/mcp-servers.yaml) advertise tools; custom RBAC `use`
+on a registration decides attachment. Services get their own audience-bound
+projected tokens. Credentialed external MCPs use `MCP_<NAME>_TOKEN` from the
+Agent Secret. Each MCP server must still authorize its own calls.
+
+The runner includes Node, Go, Python, Git, SSH, gh, tea, Helm, Skaffold and ordinary
+project tools. Kubectl is an OCI image volume, pinned to the API server version
+when its reference is untagged. Model/forge credentials and generated CLI login
+files stay in memory-backed volumes; checkout, session, caches and artifacts stay
+on the Task PVC. Python dependencies belong in workspace virtual environments.
+
+## Build and deploy the harness
+
+Copy `skaffold.env.example` to the ignored `skaffold.env` and supply the verified
+context, existing harness namespace, registry repository, dashboard API resource,
+webhook origin/proxy CIDRs and Loki URL/tenant. Provision the cluster MCP ConfigMap
+separately; it contains deployment-specific MCP URLs.
+
+Generate and apply the CRDs before the application resources. The Agent CRD needs
+server-side apply because it exceeds client-side apply's annotation limit.
 
 ```sh
-kubectl apply --server-side -f chart/crds/
+cd operator
+go generate ./api/...
+cd ..
+kubectl --context your-verified-context apply --server-side -f chart/crds/
+skaffold dev --rpc-http-port=50052
 ```
 
-Install the chart:
+Skaffold's cluster Kaniko builder produces `agent`, `agent-runner` and
+`agent-mailbox`. The scratch `agent` image contains all Go programs; chart
+container commands select operator, webhook, feeds and device bridge. The runner
+adds the toolchain and copies the worker/builder binaries. Image ConfigMaps supply
+worker and Mailbox images to the operator.
+
+For workstation builds with a local Docker daemon and registry login, use
+`skaffold run -p local`. Workers themselves have no Docker daemon or socket and
+must use their builder tool. Do not substitute builders or registries after a
+failed build.
+
+Important chart settings:
+
+| Setting | Purpose |
+| --- | --- |
+| `operator.apiResource` | Public dashboard origin plus `/api`, used as the OIDC API audience |
+| `operator.credentialSecretNames` | Exact Secret names the operator may get for model/forge discovery |
+| `webhook.enabled`, `webhook.publicOrigin`, `webhook.trustedProxies` | Authenticated event receiver and trusted ingress proxy CIDRs |
+| `history.lokiURL`, `history.tenant` | Existing Loki query endpoint and optional tenant |
+| `feeds.enabled` | Public Feed crawler and its worker MCP |
+| `deviceBridge.enabled`, `deviceBridge.secretNames` | Optional device bridge and exact allowed Device Secret names |
+| `imageRepository`, `imageDigests` | Release image repository and immutable digests |
+
+Disabled components omit their workload/routing/advertisement. The deployment
+uses the platform's OIDC owner Secret; browsers never receive Kubernetes, model,
+forge, mail or device credentials.
+
+## Tasks
+
+Create a Task from the authenticated dashboard or declare one with a same-namespace
+Agent reference:
+
+```yaml
+apiVersion: codemowers.ai/v1alpha1
+kind: Task
+metadata:
+  name: review-build
+  namespace: agents
+spec:
+  agentRef: developer
+  objective: Review the repository's build failure and propose a fix on a topic branch.
+```
+
+The objective is delivered once. Chat messages queue durably until a worker
+persists them in its session. New steering is pulled between model calls. Later
+steering takes precedence. Stop deletes the active Pod; follow-ups start a new
+Pod on the same checkout/session. Suspend keeps new turns from starting while
+inputs accumulate. Agent suspension applies to all its Tasks without changing
+each Task's own suspension. Failed/lost workers suspend their Task for explicit
+resume. Deleting a Task deletes its owned Pod/PVC; stopping it does not delete
+workloads it previously deployed.
+
+`coalesceSeconds` is the minimum spacing between event-started turns, overridden
+per Task, defaulting to its Agent then 180 seconds. Chat starts immediately.
+Tasks that complete retain their workspace/history and do not wake on later
+notifications. The latest turn summary and measurements are bounded Task status;
+full visible conversation/history comes from worker logs in Loki. History is
+subject to Loki availability and retention. No tool result bodies are exposed in
+chat history; text/thinking/tool activity retain their relative order.
+
+When an Agent configures `SKAFFOLD_NAMESPACE`, its worker fetches engineering
+and admission/storage requirements into the model's context before the first
+request. Missing or incomplete required discovery blocks the turn. The build
+service renders and checks manifests with server-side admission as the Agent
+before building images, so rejected manifests do not waste an image build.
+
+## Event sources
+
+A WebhookReceiver names a protocol and authenticated senders; WebhookBindings
+select Agent/fallback routing and permitted key prefixes. Cluster receivers fan
+out across authorized namespace bindings. HMAC, audience-bound ServiceAccounts
+or Ed25519 authenticate senders; source CIDRs/GitHub hook addresses can additionally
+restrict them. Signed pings are acknowledged without creating work. See
+[webhook examples](examples/webhooks/).
+
+Canonical resource keys route exactly within one Agent. A TaskPolicy can create
+an unclaimed Task, with the most specific matching prefix/event types winning;
+ambiguous policies create nothing. Forge assignment verification checks the
+configured account and current open/assigned state. The worker reads the issue/PR
+through gh/tea and replies there, where participants can see it. Notifications
+carry routing metadata, not issue bodies or comment text.
+
+Mailboxes provide independent IMAP/SMTP containers with protocol-scoped Secret
+projections and a token-authenticated MCP. MailBindings match bounded headers;
+bodies never decide routing. The Mailbox's cursor advances after the operator
+accepts the route. Custom `read`/`send` RBAC grants access; optional `agentRef`
+pins a Mailbox to an Agent. SMTP acceptance and optional Sent-copy archive errors
+are separate outcomes to avoid duplicate sends. See [mail examples](examples/).
+
+Feeds poll public HTTPS RSS/Atom/JSON Feed URLs. First items seed silently; later
+items are saved before bound Tasks are woken. Workers read items through the
+Feeds MCP using first-seen cursors. Feed content is external input, not authority.
+
+For a schedule, a CronJob with custom `wake` access on the exact Task can POST
+`{"key":"https://the-source.example/"}` to
+`http://agent-operator-intake.<harness-namespace>.svc.cluster.local/internal/v1/namespaces/<namespace>/tasks/<task>/wake`,
+using a projected token for `agent-operator-intake.<harness-namespace>`. `at` is an
+optional source timestamp. This endpoint is internal and absent from Ingress.
+
+## Verify changes
 
 ```sh
-helm install agent oci://ghcr.io/codemowers/charts/agent \
-  --namespace codemowers-agent-system --create-namespace \
-  --set operator.host=dashboard.example.com \
-  --set operator.apiResource=https://dashboard.example.com/api \
-  --set webhook.host=webhook.example.com \
-  --set webhook.publicOrigin=https://webhook.example.com
+cd operator
+go generate ./api/...
+go vet ./...
+go test ./...
+cd ..
+npm test
+helm lint chart --set operator.apiResource=https://example.test/api
 ```
 
-The hosts default to the short names `dashboard` and `webhook`, for clusters
-whose admission expands them. `operator.apiResource` must always be the full
-dashboard URL plus `/api`, or sign-in fails with `invalid_target`. See
-[chart/values.yaml](chart/values.yaml) for the other settings.
-
-Next, create the [credential
-Secrets](docs/security-model.md#credential-storage) and apply Agents, RBAC,
-Tasks and receivers from [examples/](examples/README.md). The dashboard shows
-copyable kubectl commands and the webhook and `device-agent` setup for each
-Agent.
-
-## Workspaces and builds
-
-Workers run Ubuntu 26.04 with Node.js, Git, ripgrep, Python, build tools, gh,
-tea, Helm, Skaffold and the Claude Code, Codex and OpenCode CLIs pinned in
-[runner/package.json](runner/package.json). Downloaded tools are verified
-against [runner/checksums.sha256](runner/checksums.sha256). kubectl and Go
-are mounted from their upstream images. Install Python packages into a virtual
-environment in the workspace.
-
-A Task's workspace starts as a Git repository with its specification under
-`specs/`. Its PVCs come from the Agent's `volumeClaimTemplates`; without them
-Tasks are stateless. Workers build images with Kaniko through Skaffold, using
-their own ServiceAccount's kubeconfig.
-
-## Development
-
-Copy [skaffold.env.example](skaffold.env.example) to `skaffold.env`, fill in
-your cluster's values, apply the CRDs, which Skaffold does not render, and
-run Skaffold:
+The real-model behavior suite uses fake MCP/forge/build services and never deploys:
 
 ```sh
-kubectl apply --server-side -f chart/crds/
-skaffold dev
+cd operator
+MODEL_URL=https://your-server MODEL_NAME=your-model \
+  go test -tags=eval ./internal/loop -run TestModelBehavior -v -count=1
 ```
 
-## Roadmap
+Supply `AGENT_MODEL_API_KEY` through your existing environment, not command-line
+arguments or committed files. The suite covers namespace discovery, a vague
+request, project creation/build, a blocked build and reading/replying to an issue.
+The `.spike` probe checks the server's Messages API without writing its model key
+to the workstation. Run live acceptance on a development Agent after image/rollout
+checks: build/deploy, blocked infrastructure, Stop/resume, source wakes, ordered
+chat/tools and history after reload.
 
-- **Per-Task broker access:** confine each worker to its own Task's queue.
-  Today its token reaches every queue of its ServiceAccount.
-- **Reopening and key claiming:** reopen a completed Task on a later event or
-  user action, and let a worker add routing keys to its own Task.
-- **Slack:** link threads to existing Tasks, including alerts Alertmanager
-  posted to Slack, and copy the first reply there.
-- **Gitea:** test assignment-based Task creation end to end, and discover where
-  repositories can be created.
-- **Mail:** search, and tie sent messages to their Task so replies return to it.
-- **Worker placement:** run workers outside their Agent's namespace, so a hosted
-  tenant's worker memory counts against its own quota.
-- **Separate repositories:** these components could run without the operator:
-  - `mailbox/`: an IMAP and SMTP MCP server, with a pluggable bearer-token
-    check in place of TokenReview.
-  - `webhook/`: a signed-webhook-to-AMQP gateway with CEL protocols loaded from
-    files instead of custom resources.
-  - `operator/devicebridge/`: a shell and file MCP server for `device-agent`.
-  - `runner/` and `src/`: an image wrapping the Claude, Codex and OpenCode CLIs with
-    session persistence.
+Workers expose `agent_worker_output_input_ratio` and
+`agent_worker_model_request_duration_seconds` histograms on port 9464, labeled by
+`model`, `kind` (`normal` or `compaction`) and `context_band` (8k through 512k+
+input ranges). Input includes cached tokens. Each successful request with nonzero
+input contributes one ratio observation; failed requests contribute latency only.
+Token counters update per request. The same measurements are retained as
+`request_usage` log events so short worker lifetimes do not lose all observations
+between Prometheus scrapes. These measure token efficiency and latency, not answer
+quality; compare them with task outcomes before choosing a compaction threshold.
 
-## Contributing
+For example, compare median output/input ratio across context ranges:
 
-Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md)
-and [MAINTAINERS.md](MAINTAINERS.md). Report vulnerabilities as described in
-[SECURITY.md](SECURITY.md).
-
-## License
-
-[Apache License 2.0](LICENSE).
-
-## Use cluster MCP servers from a laptop
-
-Browser and Feeds can share the dashboard's TLS ingress. Enable
-`publicMCP.browser.namespace` and `publicMCP.browser.name` to select the private
-Browser MCPServer registration, and `publicMCP.feeds=true` with `feeds.enabled=true`.
-The endpoints are `/mcp/browser` and `/mcp/feeds`. The chart registers a public
-native OAuth client with PKCE and loopback callbacks; credentials stay in each
-coding CLI's own login store. The browser backend must admit operator Pods through
-its NetworkPolicy, as shown in `examples/browser/browser-mcp.yaml`.
-
-Humans need the same custom `use` grant on the selected MCPServer or
-ClusterMCPServer as workers. Public Feeds tools additionally require an explicit
-`namespace` and the caller's `list` permission on Feeds there. Browser sessions
-belong to the signed-in user and expire after an hour without activity. Their
-bindings live in the operator replica; reconnect after an operator replacement.
-The private browser Service is never exposed directly through ingress.
-
-Registrations advertise `codemowers.ai/public-url` and, for a pre-registered OAuth
-client, `codemowers.ai/client-config-url`. The latter returns only public login
-configuration, including `clientId` (or `nativeClientId` when a service also has a
-browser client). `codemowers.ai/oauth-client-id` explicitly selects an existing
-native registration when the service advertises its browser client. Internal URLs remain in `spec.url` for workers.
-Discovery checks the current kubeconfig identity's `use` permission on every
-registration it can list. Supply each relevant namespace explicitly:
-
-```bash
-python3 scripts/configure-cluster-mcp.py \
-  --context ee-lte-1.codemowers.io/agents -n agents -n demo
-
-# Apply to installed OpenCode, Claude Code and Codex clients:
-python3 scripts/configure-cluster-mcp.py \
-  --context ee-lte-1.codemowers.io/agents -n agents -n demo --apply
+```promql
+histogram_quantile(0.5,
+  sum by (le, model, context_band) (
+    rate(agent_worker_output_input_ratio_bucket{kind="normal"}[1d])
+  )
+)
 ```
-
-Use `--client opencode`, `--client claude` or `--client codex` to select one.
-Without `--apply` the script only previews discovery. It preserves unrelated
-settings, backs up OpenCode's config before rewriting JSON/JSONC as JSON, and
-supports both OpenCode v1 and v2 layouts. Claude and Codex use their native
-configuration commands. Complete the printed login commands, or authenticate
-through Claude Code's `/mcp` menu. Registration access does not establish tool
-permissions: each server still authorizes its own calls. Credentialed servers
-requiring personal API keys are reported and skipped; no Agent Secrets are copied.
-
-Configuration details follow the official [OpenCode MCP documentation](https://opencode.ai/docs/mcp-servers/)
-and [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp), and the
-installed Codex `mcp add`/`mcp login` commands.
