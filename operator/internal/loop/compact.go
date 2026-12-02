@@ -29,6 +29,14 @@ func (s *Session) Replace(messages []Message) error {
 				return err
 			}
 		}
+		if s.ThinkingBinding != "" {
+			if err := json.NewEncoder(f).Encode(struct {
+				Binding string `json:"thinking_binding"`
+			}{s.ThinkingBinding}); err != nil {
+				f.Close()
+				return err
+			}
+		}
 		for _, m := range messages {
 			if err := json.NewEncoder(f).Encode(struct {
 				Message

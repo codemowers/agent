@@ -17,6 +17,9 @@ type Session struct {
 	Messages []Message
 	Seen     map[string]bool
 	Model    *SessionModel
+	// ThinkingBinding is the block binding every later request of this
+	// session sends, recorded once the API refused replayed thinking.
+	ThinkingBinding string
 	// Truncated counts the torn bytes OpenSession cut after the last full line.
 	Truncated int64
 }
@@ -52,6 +55,32 @@ func (s *Session) CheckpointModel(model SessionModel) error {
 		}
 	}
 	s.Model = &model
+	return nil
+}
+
+// SetThinkingBinding records the block binding for every later request,
+// including those of later turns and after a restart.
+func (s *Session) SetThinkingBinding(binding string) error {
+	if s.Path != "" {
+		f, err := os.OpenFile(s.Path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+		if err != nil {
+			return err
+		}
+		err = json.NewEncoder(f).Encode(struct {
+			Binding string `json:"thinking_binding"`
+		}{binding})
+		if err == nil {
+			err = f.Sync()
+		}
+		closeErr := f.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	s.ThinkingBinding = binding
 	return nil
 }
 
@@ -91,6 +120,7 @@ func OpenSession(path string) (*Session, error) {
 			Message
 			Receipts []string      `json:"receipts,omitempty"`
 			Model    *SessionModel `json:"session_model,omitempty"`
+			Binding  string        `json:"thinking_binding,omitempty"`
 		}
 		if err := json.Unmarshal(line, &disk); err != nil {
 			return nil, fmt.Errorf("read session at byte %d: %w", offset, err)
@@ -98,6 +128,10 @@ func OpenSession(path string) (*Session, error) {
 		offset += int64(len(line))
 		if disk.Model != nil {
 			s.Model = disk.Model
+			continue
+		}
+		if disk.Binding != "" {
+			s.ThinkingBinding = disk.Binding
 			continue
 		}
 		disk.Message.Receipts = disk.Receipts
