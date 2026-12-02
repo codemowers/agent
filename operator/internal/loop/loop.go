@@ -190,7 +190,22 @@ func (l *Loop) Run(ctx context.Context, inputs []Block) (Result, error) {
 		if l.ContextWindow > 0 && l.estimateContext()+int64(request.MaxTokens) > l.ContextWindow {
 			return result, fmt.Errorf("session does not fit model %s's %d-token context after compaction; reduce the prompt or select a larger model", request.Model, l.ContextWindow)
 		}
+		if l.HostedAPI {
+			request.BlockBinding = l.Session.ThinkingBinding
+		}
 		response, err := l.complete(ctx, request, &result)
+		var apiErr *APIError
+		if err != nil && l.HostedAPI && request.BlockBinding == "" && errors.As(err, &apiErr) && apiErr.ThinkingBindingMismatch() {
+			// Replayed thinking no longer matches its prefix, typically
+			// because the attached MCP tools changed between turns. The
+			// refusal streamed nothing; retry with unverifiable thinking
+			// dropped and keep that for the rest of the session.
+			if err := l.Session.SetThinkingBinding(DropMismatchedThinking); err != nil {
+				return result, err
+			}
+			request.BlockBinding = DropMismatchedThinking
+			response, err = l.complete(ctx, request, &result)
+		}
 		if err != nil {
 			return result, err
 		}

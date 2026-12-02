@@ -34,13 +34,16 @@ type Tool struct {
 }
 
 type Request struct {
-	Silent    bool           `json:"-"`
-	Model     string         `json:"model"`
-	MaxTokens int            `json:"max_tokens"`
-	System    []Block        `json:"system,omitempty"`
-	Messages  []Message      `json:"messages"`
-	Tools     []Tool         `json:"tools,omitempty"`
-	Thinking  map[string]any `json:"thinking,omitempty"`
+	Silent bool `json:"-"`
+	// BlockBinding is the Claude API's thinking.block_binding
+	// prefix_mismatch_behavior; set, the client sends it with its beta header.
+	BlockBinding string         `json:"-"`
+	Model        string         `json:"model"`
+	MaxTokens    int            `json:"max_tokens"`
+	System       []Block        `json:"system,omitempty"`
+	Messages     []Message      `json:"messages"`
+	Tools        []Tool         `json:"tools,omitempty"`
+	Thinking     map[string]any `json:"thinking,omitempty"`
 	// OutputConfig carries the Messages API effort.
 	OutputConfig *OutputConfig `json:"output_config,omitempty"`
 	// ChatTemplateKwargs are llama.cpp chat template variables.
@@ -113,6 +116,21 @@ type APIError struct {
 func (e *APIError) Error() string {
 	return fmt.Sprintf("model API HTTP %d (%s): %s", e.Status, e.Kind, e.Message)
 }
+
+// ThinkingBindingMismatch reports the Claude API refusing replayed thinking
+// whose request prefix changed, such as an MCP server attached or removed
+// since the block was written. The refusal names the drop_block setting.
+func (e *APIError) ThinkingBindingMismatch() bool {
+	return e.Status == 400 && strings.Contains(e.Message, "prefix_mismatch_behavior")
+}
+
+// DropMismatchedThinking is the block binding that drops replayed thinking
+// the API cannot verify instead of failing the request.
+const DropMismatchedThinking = "drop_block"
+
+// thinkingBindingBeta is required with thinking.block_binding.
+const thinkingBindingBeta = "thinking-binding-controls-2026-08-01"
+
 func (e *APIError) CreditsExhausted() bool {
 	s := strings.ToLower(e.Message)
 	return (e.Status == 400 || e.Status == 402) && (strings.Contains(s, "credit balance") || strings.Contains(s, "insufficient credit") || strings.Contains(s, "quota exhausted"))
@@ -134,11 +152,21 @@ func HostedAPI(baseURL string) bool {
 }
 
 func (c *MessagesClient) Complete(ctx context.Context, request Request) (Response, error) {
-	if HostedAPI(c.BaseURL) {
+	if !HostedAPI(c.BaseURL) {
+		// Block binding is a Claude API control; other servers do not take it.
+		request.BlockBinding = ""
+	} else {
 		// Newer Claude models omit readable thinking unless requested.
 		// Silent compaction requests keep their low-effort configuration.
 		if !request.Silent && request.Thinking == nil {
 			request.Thinking = map[string]any{"type": "adaptive", "display": "summarized"}
+		}
+		// The binding is accepted only with adaptive thinking.
+		if request.BlockBinding != "" && request.Thinking["type"] == "adaptive" {
+			request.Thinking = maps.Clone(request.Thinking)
+			request.Thinking["block_binding"] = map[string]any{"prefix_mismatch_behavior": request.BlockBinding}
+		} else {
+			request.BlockBinding = ""
 		}
 		cached := func(b Block) Block {
 			v := maps.Clone(b)
@@ -208,6 +236,9 @@ func (c *MessagesClient) Complete(ctx context.Context, request Request) (Respons
 		}
 		req.Header.Set("x-api-key", c.APIKey)
 		req.Header.Set("anthropic-version", "2023-06-01")
+		if request.BlockBinding != "" {
+			req.Header.Set("anthropic-beta", thinkingBindingBeta)
+		}
 		req.Header.Set("User-Agent", "codemowers-agent (+https://github.com/codemowers/agent)")
 		res, err := client.Do(req)
 		if err != nil {

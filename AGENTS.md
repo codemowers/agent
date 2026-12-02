@@ -165,7 +165,13 @@ The client handles SSE text, tool argument JSON, thinking/signature and redacted
 blocks; unknown fields of content blocks survive session round trips. Completed
 streams are closed explicitly. Connection failures, HTTP 429/5xx and streams that
 end before any content block are retried with backoff for up to five minutes,
-covering a restarting model server; streams with content are never replayed. Credit exhaustion suspends only the owning Task;
+covering a restarting model server; streams with content are never replayed.
+When the Claude API refuses replayed thinking whose request prefix changed,
+typically because the attached MCP tools changed between turns, the worker
+retries once with `thinking.block_binding.prefix_mismatch_behavior: drop_block`
+(beta `thinking-binding-controls-2026-08-01`) and records that in the session,
+so every later request of the Task sends it, also after restarts and
+compaction. Credit exhaustion suspends only the owning Task;
 transient network/rate-limit errors are not classified as exhausted credits.
 Hosted Claude requests cache system/tools/recent context. The model selection's
 `contextTokens` (else `AGENT_CONTEXT_TOKENS`, else 60% of the model's context as
