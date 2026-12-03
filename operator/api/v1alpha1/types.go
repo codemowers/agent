@@ -411,6 +411,7 @@ type AgentList struct {
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=".status.reason"
 // +kubebuilder:printcolumn:name="Pod",type=string,JSONPath=".status.workerPodName"
 // +kubebuilder:printcolumn:name="Suspended",type=boolean,JSONPath=".spec.suspend"
+// +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=".spec.schedule.cron",priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 
 // Task is one unit of work of an Agent. Each turn runs in its own Pod on the
@@ -484,6 +485,10 @@ type TaskSpec struct {
 	// +kubebuilder:validation:items:Pattern=`^[a-z][a-z0-9-]*$`
 	// +listType=set
 	Controls []string `json:"controls,omitempty"`
+
+	// Schedule wakes the Task at the times a cron expression names, like any
+	// other wake: turns still respect coalescing, suspension and completion.
+	Schedule *TaskSchedule `json:"schedule,omitempty"`
 }
 
 // +kubebuilder:validation:XValidation:rule="self.kind == 'repository' ? has(self.repositoryOwner) && has(self.repositoryName) : has(self.id) && size(self.id) > 0",message="repository references name an owner and repository; other kinds need an id"
@@ -562,6 +567,9 @@ type TaskStatus struct {
 	// the key and time are kept; the worker reads the activity at its source.
 	// +kubebuilder:validation:MaxItems=64
 	Wakes []TaskWake `json:"wakes,omitempty"`
+	// LastScheduledAt is the latest schedule time recorded as a wake. A run
+	// missed while the operator was down is recorded once when it returns.
+	LastScheduledAt *metav1.Time `json:"lastScheduledAt,omitempty"`
 	// LastEventTurnAt spaces event-started turns by the coalescing window.
 	LastEventTurnAt *metav1.Time `json:"lastEventTurnAt,omitempty"`
 	// LastActivityAt orders the dashboard Task list: the latest prompt, wake

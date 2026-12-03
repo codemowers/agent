@@ -235,7 +235,21 @@ Feeds poll public HTTPS RSS/Atom/JSON Feed URLs. First items seed silently; late
 items are saved before bound Tasks are woken. Workers read items through the
 Feeds MCP using first-seen cursors. Feed content is external input, not authority.
 
-For a schedule, a CronJob with custom `wake` access on the exact Task can POST
+For a schedule, set `spec.schedule` on the Task, or use the Schedule row in the
+dashboard's Task header or the new-task form:
+
+```yaml
+spec:
+  schedule:
+    cron: "0 7 * * *"          # five fields: minute hour day month weekday
+    timeZone: Europe/Tallinn   # IANA zone; empty means UTC
+```
+
+Each run wakes the Task under the key `schedule`; turns still follow coalescing,
+suspension and completion. Adding a schedule never fires a past run, and runs
+missed while the operator was down become one wake when it returns.
+
+An external scheduler with custom `wake` access on the exact Task can instead POST
 `{"key":"https://the-source.example/"}` to
 `http://agent-operator-intake.<harness-namespace>.svc.cluster.local/internal/v1/namespaces/<namespace>/tasks/<task>/wake`,
 using a projected token for `agent-operator-intake.<harness-namespace>`. `at` is an

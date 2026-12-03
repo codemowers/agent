@@ -302,6 +302,17 @@ namespace, with matching live Mailbox UID. Direct wake also requires the exact
 Task's custom `wake` verb. A CronJob can POST `{key?, at?}` to
 `/internal/v1/namespaces/<namespace>/tasks/<task>/wake`.
 
+`Task.spec.schedule` `{cron, timeZone}` takes five plain cron fields (no
+descriptors or in-expression zones) in an IANA zone, default UTC; the operator
+image embeds tzdata. The controller records each due run as a wake with key
+`schedule` at the scheduled time and keeps `status.lastScheduledAt`, so restarts
+never repeat a run. A schedule first seen starts from now; missed runs collapse
+into one wake for the latest; removing the schedule clears its state. Suspended
+Tasks still collect scheduled wakes; completed ones do not. An invalid expression
+sets condition `Scheduled=False`. The dashboard shows the cron, zone and next run
+and edits it with `prompt` access through `POST .../schedule`; an empty cron
+removes it.
+
 Webhook receivers authenticate HMAC, audience-bound ServiceAccounts or Ed25519;
 CIDRs/GitHub hook ranges can restrict authenticated senders further. Trust
 X-Forwarded-For only from configured proxy CIDRs. Namespaced receivers bind locally;

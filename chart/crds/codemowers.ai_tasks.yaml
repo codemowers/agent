@@ -29,6 +29,10 @@ spec:
     - jsonPath: .spec.suspend
       name: Suspended
       type: boolean
+    - jsonPath: .spec.schedule.cron
+      name: Schedule
+      priority: 1
+      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -312,6 +316,27 @@ spec:
                 maxItems: 32
                 type: array
                 x-kubernetes-list-type: set
+              schedule:
+                description: |-
+                  Schedule wakes the Task at the times a cron expression names, like any
+                  other wake: turns still respect coalescing, suspension and completion.
+                properties:
+                  cron:
+                    description: |-
+                      Cron is a five-field cron expression (minute hour day-of-month month
+                      day-of-week), such as "0 7 * * *".
+                    maxLength: 100
+                    minLength: 9
+                    type: string
+                  timeZone:
+                    description: |-
+                      TimeZone is the IANA time zone the expression is read in, such as
+                      Europe/Tallinn. Empty means UTC.
+                    maxLength: 64
+                    type: string
+                required:
+                - cron
+                type: object
               suspend:
                 default: false
                 description: Suspend stops the current turn and prevents new ones.
@@ -510,6 +535,12 @@ spec:
               lastEventTurnAt:
                 description: LastEventTurnAt spaces event-started turns by the coalescing
                   window.
+                format: date-time
+                type: string
+              lastScheduledAt:
+                description: |-
+                  LastScheduledAt is the latest schedule time recorded as a wake. A run
+                  missed while the operator was down is recorded once when it returns.
                 format: date-time
                 type: string
               lastTurn:

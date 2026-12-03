@@ -89,7 +89,25 @@ type TaskReconciler struct {
 	KubectlTag, HarnessNamespace string
 }
 
+// Reconcile runs reconcileTask and requeues for the Task's next scheduled
+// run unless an earlier requeue is due.
 func (r *TaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var next time.Time
+	result, err := r.reconcileTask(ctx, req, &next)
+	if err != nil || next.IsZero() || result.Requeue {
+		return result, err
+	}
+	delay := time.Until(next)
+	if delay < time.Second {
+		delay = time.Second
+	}
+	if result.RequeueAfter == 0 || delay < result.RequeueAfter {
+		result.RequeueAfter = delay
+	}
+	return result, nil
+}
+
+func (r *TaskReconciler) reconcileTask(ctx context.Context, req ctrl.Request, next *time.Time) (ctrl.Result, error) {
 	var task agentsv1alpha1.Task
 	if err := r.Get(ctx, req.NamespacedName, &task); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -118,6 +136,14 @@ func (r *TaskReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			task.Status.Pending = []agentsv1alpha1.TaskInput{{ID: "objective", Actor: "Objective", Text: task.Spec.Objective, At: metav1.Now()}}
 		}
 		return ctrl.Result{Requeue: true}, r.Status().Patch(ctx, &task, patch)
+	}
+	// Suspended Tasks still collect scheduled wakes, like any other wake.
+	base := client.MergeFromWithOptions(task.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	var scheduled bool
+	if *next, scheduled = applySchedule(&task, time.Now()); scheduled {
+		if err := r.Status().Patch(ctx, &task, base); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	var pods corev1.PodList
 	if err := r.List(ctx, &pods, client.InNamespace(task.Namespace), client.MatchingLabels{"codemowers.ai/task": task.Name}); err != nil {
