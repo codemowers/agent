@@ -133,7 +133,7 @@ func TestObserverReadsButCannotPromptOrSuspend(t *testing.T) {
 	if w := perform(h, "GET", "/api/tasks/team/task", "", "valid"); w.Code != 200 {
 		t.Fatal(w.Code)
 	}
-	for _, path := range []string{"prompts", "suspend", "stop"} {
+	for _, path := range []string{"prompts", "suspend", "stop", "schedule"} {
 		if w := perform(h, "POST", "/api/tasks/team/task/"+path, `{"body":"hi","suspend":true}`, "valid"); w.Code != 403 {
 			t.Fatal(path, w.Code)
 		}
@@ -155,5 +155,34 @@ func TestModelSelectionIsLimitedToDeclaredProviders(t *testing.T) {
 	h.Client.Get(context.Background(), client.ObjectKeyFromObject(task), task)
 	if task.Spec.Model == nil || task.Spec.Model.Provider != "qwen" || task.Spec.Model.Name != "qwen.gguf" || len(task.Status.Pending) != 1 {
 		t.Fatalf("prompt did not switch the model: %+v %+v", task.Spec.Model, task.Status.Pending)
+	}
+}
+
+func TestScheduleIsSetValidatedAndRemoved(t *testing.T) {
+	h, task := apiFixture(t)
+	for _, body := range []string{`{"cron":"@every 1s"}`, `{"cron":"0 7 * *"}`, `{"cron":"0 7 * * *","timeZone":"Mars/Olympus"}`, `{"cron":"CRON_TZ=UTC 0 7 * * *"}`} {
+		if w := perform(h, "POST", "/api/tasks/team/task/schedule", body, "valid"); w.Code != 400 {
+			t.Fatal("accepted", body, w.Code)
+		}
+	}
+	if w := perform(h, "POST", "/api/tasks", `{"agentName":"developer","agentNamespace":"team","objective":"Watch","schedule":{"cron":"61 * * * *"}}`, "valid"); w.Code != 400 {
+		t.Fatal("invalid schedule accepted on create:", w.Code)
+	}
+	if w := perform(h, "POST", "/api/tasks/team/task/schedule", `{"cron":" 0  7 * * * ","timeZone":"Europe/Tallinn"}`, "valid"); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	h.Client.Get(context.Background(), client.ObjectKeyFromObject(task), task)
+	if s := task.Spec.Schedule; s == nil || s.Cron != "0 7 * * *" || s.TimeZone != "Europe/Tallinn" {
+		t.Fatalf("schedule not stored: %+v", s)
+	}
+	if item := taskDisplay(task); item.NextRunAt == "" || item.ScheduleError != "" {
+		t.Fatalf("next run missing: %+v", item)
+	}
+	if w := perform(h, "POST", "/api/tasks/team/task/schedule", `{"cron":""}`, "valid"); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	h.Client.Get(context.Background(), client.ObjectKeyFromObject(task), task)
+	if task.Spec.Schedule != nil {
+		t.Fatal("schedule not removed")
 	}
 }

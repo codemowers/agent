@@ -131,6 +131,7 @@ func (h *Handler) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/stop", h.stopTurn)
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/mcps", h.setMCPDisabled)
 	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/controls", h.setControl)
+	mux.HandleFunc("POST /api/tasks/{namespace}/{name}/schedule", h.setSchedule)
 	mux.HandleFunc("DELETE /api/tasks/{namespace}/{name}", h.deleteTask)
 	root, _ := fs.Sub(publicAssets, "public")
 	static := http.FileServer(http.FS(root))
@@ -178,6 +179,11 @@ type taskItem struct {
 	Completed    bool     `json:"completed,omitempty"`
 	DisabledMCPs []string `json:"disabledMcps,omitempty"`
 	Controls     []string `json:"controls"`
+	// Schedule wakes the Task; NextRunAt is its next time and ScheduleError
+	// says why an expression applied outside the dashboard does not run.
+	Schedule      *agentsv1alpha1.TaskSchedule `json:"schedule,omitempty"`
+	NextRunAt     string                       `json:"nextRunAt,omitempty"`
+	ScheduleError string                       `json:"scheduleError,omitempty"`
 	// Compactions totals the Task's session summaries across turns.
 	Compactions int64 `json:"compactions,omitempty"`
 	// Model is the Task's selection; nil follows the Agent default.
@@ -209,6 +215,7 @@ type createTaskReq struct {
 	Objective      string                         `json:"objective"`
 	Model          *agentsv1alpha1.ModelSelection `json:"model,omitempty"`
 	Controls       []string                       `json:"controls,omitempty"`
+	Schedule       *agentsv1alpha1.TaskSchedule   `json:"schedule,omitempty"`
 }
 
 type sendPromptReq struct {
@@ -518,6 +525,11 @@ func (h *Handler) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task.Spec.Controls = req.Controls
+	if err := validSchedule(req.Schedule); err != nil {
+		jsonError(w, err, 400)
+		return
+	}
+	task.Spec.Schedule = req.Schedule
 	if err := h.Client.Create(r.Context(), task); err != nil {
 		jsonError(w, err, 500)
 		return
@@ -738,6 +750,53 @@ func (h *Handler) setControl(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string][]string{"controls": controls})
 }
 
+func validSchedule(schedule *agentsv1alpha1.TaskSchedule) error {
+	if schedule == nil {
+		return nil
+	}
+	if len(schedule.Cron) > 100 || len(schedule.TimeZone) > 64 {
+		return fmt.Errorf("schedule is too long")
+	}
+	_, _, err := schedule.Parse()
+	return err
+}
+
+// setSchedule sets or, with an empty cron, removes the Task's schedule.
+func (h *Handler) setSchedule(w http.ResponseWriter, r *http.Request) {
+	identity, task, ok := h.authorizedTask(w, r, verbPrompt)
+	if !ok {
+		return
+	}
+	var req agentsv1alpha1.TaskSchedule
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil {
+		jsonError(w, fmt.Errorf("invalid schedule"), 400)
+		return
+	}
+	req.Cron, req.TimeZone = strings.Join(strings.Fields(req.Cron), " "), strings.TrimSpace(req.TimeZone)
+	schedule := &req
+	if req.Cron == "" {
+		schedule = nil
+	} else if err := validSchedule(schedule); err != nil {
+		jsonError(w, err, 400)
+		return
+	}
+	patch := client.MergeFrom(task.DeepCopy())
+	task.Spec.Schedule = schedule
+	if err := h.Client.Patch(r.Context(), task, patch); err != nil {
+		jsonError(w, err, http.StatusServiceUnavailable)
+		return
+	}
+	action := "Removed the schedule"
+	if schedule != nil {
+		action = "Scheduled " + schedule.Cron
+		if schedule.TimeZone != "" {
+			action += " " + schedule.TimeZone
+		}
+	}
+	h.recordUserAction(r, task, identity, action)
+	jsonOK(w, map[string]any{"schedule": schedule})
+}
+
 // stopTurn asks the worker to preserve its partial result and end its
 // container. Its PVC and native session remain available for follow-ups.
 func (h *Handler) canDeleteTask(r *http.Request, identity caller, task *agentsv1alpha1.Task, agent *agentsv1alpha1.Agent) (bool, error) {
@@ -945,6 +1004,14 @@ func (h *Handler) recordUserAction(r *http.Request, task *agentsv1alpha1.Task, i
 }
 func taskDisplay(task *agentsv1alpha1.Task) taskItem {
 	item := taskItem{Name: task.Name, Title: task.Spec.Title, Namespace: task.Namespace, AgentName: task.Spec.AgentRef, Phase: string(task.Status.Phase), Reason: task.Status.Reason, Objective: task.Spec.Objective, WorkerPod: task.Status.WorkerPodName, WorkerPodUID: task.Status.WorkerPodUID, Suspended: task.Spec.Suspend, Completed: task.Status.Completed(), DisabledMCPs: task.Spec.DisabledMCPs, Controls: nonNil(task.Spec.Controls), Compactions: task.Status.Compactions, Model: task.Spec.Model, Pending: len(task.Status.Pending), Wakes: len(task.Status.Wakes), CreatedAt: task.CreationTimestamp.Format(time.RFC3339)}
+	if schedule := task.Spec.Schedule; schedule != nil {
+		item.Schedule = schedule
+		if next, err := schedule.Next(time.Now()); err != nil {
+			item.ScheduleError = err.Error()
+		} else if !task.Status.Completed() && !next.IsZero() {
+			item.NextRunAt = next.UTC().Format(time.RFC3339)
+		}
+	}
 	if task.Status.Phase == agentsv1alpha1.TaskPhaseRunning {
 		item.Activity = "starting_runtime"
 	} else if task.Status.Phase == agentsv1alpha1.TaskPhasePending {
